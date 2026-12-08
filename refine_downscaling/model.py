@@ -25,10 +25,24 @@ class REFINEConfig:
     static_hr_channels: int = 4
     variable_dropout: float = 0.1
     drop_path: float = 0.1
+    # Predicted variables; None predicts every input. Inputs that are not
+    # predicted (e.g. tmin/tmax for a rainfall-only model) only condition the
+    # shared representation.
+    output_variables: Optional[tuple[str, ...]] = None
+
+    @property
+    def outputs(self) -> tuple[str, ...]:
+        return self.variable_names if self.output_variables is None else self.output_variables
 
     def __post_init__(self) -> None:
         if not self.variable_names:
             raise ValueError("At least one variable is required")
+        if self.output_variables is not None:
+            if not self.output_variables or len(set(self.output_variables)) != len(self.output_variables):
+                raise ValueError("output_variables must be non-empty and unique")
+            missing = set(self.output_variables) - set(self.variable_names)
+            if missing:
+                raise ValueError(f"output_variables must also be inputs: {sorted(missing)}")
         if self.embed_dim % self.num_heads:
             raise ValueError("embed_dim must be divisible by num_heads")
         if self.scale_factor < 1:
@@ -45,12 +59,19 @@ class REFINEConfig:
     def to_dict(self) -> dict:
         result = asdict(self)
         result["variable_names"] = list(self.variable_names)
+        # Keep configurations that predict every input byte-for-byte unchanged.
+        if self.output_variables is None:
+            result.pop("output_variables")
+        else:
+            result["output_variables"] = list(self.output_variables)
         return result
 
     @classmethod
     def from_dict(cls, raw: dict) -> "REFINEConfig":
         values = dict(raw)
         values["variable_names"] = tuple(values["variable_names"])
+        if values.get("output_variables") is not None:
+            values["output_variables"] = tuple(values["output_variables"])
         return cls(**values)
 
 
@@ -352,7 +373,12 @@ class REFINE(nn.Module):
         self.upsampling = nn.ModuleList([
             UpsampleFusionStage(config.embed_dim, terrain_channels, factor) for factor in stages
         ])
-        self.decoders = nn.ModuleList([VariableDecoder(config.embed_dim) for _ in config.variable_names])
+        self.decoders = nn.ModuleList([VariableDecoder(config.embed_dim) for _ in config.outputs])
+        self.register_buffer(
+            "output_channels",
+            torch.tensor([config.variable_names.index(name) for name in config.outputs], dtype=torch.long),
+            persistent=False,
+        )
 
     def _terrain_features(self, static_lr: torch.Tensor, static_hr: torch.Tensor) -> torch.Tensor:
         lr_elevation = F.interpolate(
@@ -388,6 +414,8 @@ class REFINE(nn.Module):
             x = stage(x, terrain)
         residuals = torch.cat([decoder(x) for decoder in self.decoders], dim=1)
         baseline = F.interpolate(dynamic_lr, scale_factor=self.config.scale_factor, mode="bilinear", align_corners=False)
+        if self.config.output_variables is not None:
+            baseline = baseline.index_select(1, self.output_channels)
         return baseline + residuals
 
 

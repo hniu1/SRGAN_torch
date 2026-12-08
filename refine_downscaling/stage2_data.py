@@ -29,7 +29,31 @@ def load_stage2_manifest(data_dir: Path) -> dict:
             value = Path(manifest["source"][key])
             if not value.is_absolute():
                 manifest["source"][key] = str((path.parent / value).resolve())
+    _validate_stage1_predictions(manifest)
     return manifest
+
+
+def _validate_stage1_predictions(manifest: dict) -> None:
+    """Stage-1 outputs used as Stage-2 inputs must have clean provenance.
+
+    Validation and test inputs must come from a Stage-1 model that never saw
+    those years; training inputs may be in sample only when the manifest says so.
+    """
+    predictions = manifest.get("stage1_predictions")
+    if not predictions:
+        return
+    allowed = set(manifest["splits"]["train"]["years"])
+    for split, split_record in manifest["splits"].items():
+        for year in split_record["years"]:
+            record = predictions.get("years", {}).get(str(year))
+            if not record or not record.get("path_template") or not record.get("checkpoint"):
+                raise ValueError(f"Missing Stage-1 prediction provenance for {split}/{year}")
+            training_years = record.get("checkpoint_training_years")
+            allow_in_sample = split == "train" and predictions.get("allow_in_sample_training") is True
+            if training_years is None or (year in training_years and not allow_in_sample):
+                raise ValueError(f"Stage-1 inputs must be out of sample for {split}/{year}")
+            if not set(training_years) <= allowed:
+                raise ValueError(f"Stage-1 checkpoint used held-out years for {split}/{year}")
 
 
 def _select_variables(manifest: dict, requested: Sequence[str] | None) -> tuple[str, ...]:
@@ -60,9 +84,18 @@ def _direct_crop(field, day: int, row: int, col: int, height: int, width: int) -
 
 
 class _Stage2SourceMixin:
-    def _initialize_source(self, data_dir: Path, split: str, variable_names: Sequence[str] | None) -> None:
+    def _initialize_source(
+        self, data_dir: Path, split: str, variable_names: Sequence[str] | None,
+        use_stage1_predictions: bool = True,
+    ) -> None:
         self.data_dir = Path(data_dir)
         self.manifest = load_stage2_manifest(self.data_dir)
+        # With a stage1_predictions manifest, LR inputs are the Stage-1 model's
+        # output (what Stage 2 receives in the cascade). False reads the true
+        # coarse reference instead, e.g. to score Stage 2 in isolation.
+        self.stage1_predictions = (
+            self.manifest.get("stage1_predictions") if use_stage1_predictions else None
+        )
         self.variable_names = _select_variables(self.manifest, variable_names)
         self.specs: dict[str, TransformSpec] = specs_from_manifest(self.manifest)
         self.split = split
@@ -93,14 +126,31 @@ class _Stage2SourceMixin:
             old.close()
         return dataset
 
+    def _uses_predictions(self, suffix: str) -> bool:
+        return bool(self.stage1_predictions) and suffix == self.lr_suffix
+
     def _field(self, variable: str, year: int, suffix: str):
+        if self._uses_predictions(suffix):
+            record = self.stage1_predictions["years"][str(year)]
+            path = Path(record["path_template"].format(variable=variable, year=year))
+            if not path.is_absolute():
+                path = self.data_dir / path
+            field = self._dataset(path).variables[f"{variable}_dy"]
+            expected_units = self.manifest["variable_metadata"][variable]["units"]
+            if getattr(field, "units", None) != expected_units:
+                raise ValueError(f"Stage-1 prediction units must be {expected_units}: {path}")
+            expected = (int(self.manifest["year_lengths"][str(year)]), *self.lr_shape)
+            if field.shape != expected:
+                raise ValueError(f"Stage-1 prediction shape differs: {path}: {field.shape} != {expected}")
+            return field
         path = stage2_source_path(self.data_root, variable, year, suffix)
         return self._dataset(path).variables[f"{variable}_dy"]
 
-    def _clean(self, values: np.ndarray, variable: str) -> tuple[np.ndarray, np.ndarray]:
+    def _clean(self, values: np.ndarray, variable: str, suffix: str | None = None) -> tuple[np.ndarray, np.ndarray]:
         valid = np.isfinite(values)
         metadata = self.manifest.get("variable_metadata", {}).get(variable, {})
-        if metadata.get("unit_conversion") == "kelvin_to_celsius":
+        # Stage-1 predictions are already written in canonical units.
+        if metadata.get("unit_conversion") == "kelvin_to_celsius" and not self._uses_predictions(suffix):
             values = values.copy()
             values[valid] -= np.float32(273.15)
         if variable in {"pr", "prcp", "precip", "precipitation"}:
@@ -113,12 +163,12 @@ class _Stage2SourceMixin:
         row: int, col: int, height: int, width: int,
     ) -> tuple[np.ndarray, np.ndarray]:
         values = _direct_crop(self._field(variable, year, suffix), day, row, col, height, width)
-        return self._clean(values, variable)
+        return self._clean(values, variable, suffix)
 
     def _read_full(self, variable: str, year: int, day: int, suffix: str) -> tuple[np.ndarray, np.ndarray]:
         field = self._field(variable, year, suffix)
         values = np.asarray(np.ma.filled(field[day], np.nan), dtype=np.float32)
-        return self._clean(values, variable)
+        return self._clean(values, variable, suffix)
 
     def close(self) -> None:
         for dataset in self._handles.values():
@@ -149,10 +199,18 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
         patches_per_day: int = 8,
         random_patches: bool = True,
         variable_names: Sequence[str] | None = None,
+        target_variables: Sequence[str] | None = None,
+        use_stage1_predictions: bool = True,
     ) -> None:
         if split not in {"train", "val", "test"}:
             raise ValueError("split must be train, val, or test")
-        self._initialize_source(data_dir, split, variable_names)
+        self._initialize_source(data_dir, split, variable_names, use_stage1_predictions)
+        # Inputs are every selected variable; targets may be a subset.
+        self.target_variables = (
+            self.variable_names if target_variables is None else tuple(str(name) for name in target_variables)
+        )
+        if not self.target_variables or set(self.target_variables) - set(self.variable_names):
+            raise ValueError("target_variables must be a non-empty subset of the input variables")
         self.core_size = int(core_size)
         self.halo = int(halo)
         self.context_size = self.core_size + 2 * self.halo
@@ -232,6 +290,7 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
             values, valid = self._read_patch(variable, year, day, self.lr_suffix, row, col, size, size)
             lr_values.append(values)
             lr_valid_fields.append(valid)
+        for variable in self.target_variables:
             values, valid = self._read_patch(
                 variable, year, day, self.hr_suffix,
                 row * factor, col * factor, hr_size, hr_size,
@@ -248,7 +307,7 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
         )
         hr_scaled = transform_channels_numpy(
             np.nan_to_num(hr_raw, nan=0.0, posinf=0.0, neginf=0.0),
-            self.variable_names, self.specs,
+            self.target_variables, self.specs,
         )
         lr_scaled[:, ~valid_lr] = 0.0
         hr_scaled[:, ~valid_hr] = 0.0
@@ -274,9 +333,10 @@ class Stage2FullFieldDataset(_Stage2SourceMixin, Dataset):
     """Lazily read one complete 0.25-degree/1/24-degree day for evaluation."""
 
     def __init__(
-        self, data_dir: Path, split: str = "test", variable_names: Sequence[str] | None = None
+        self, data_dir: Path, split: str = "test", variable_names: Sequence[str] | None = None,
+        use_stage1_predictions: bool = True,
     ) -> None:
-        self._initialize_source(data_dir, split, variable_names)
+        self._initialize_source(data_dir, split, variable_names, use_stage1_predictions)
         shared = self.data_dir / "shared"
         elevation_mean = float(self.manifest["static"]["elevation_mean"])
         elevation_std = float(self.manifest["static"]["elevation_std"])

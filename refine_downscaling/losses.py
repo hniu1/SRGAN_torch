@@ -11,6 +11,9 @@ import torch.nn.functional as F
 from .transforms import TransformSpec, inverse_torch
 
 
+PRECIPITATION_NAMES = frozenset({"pr", "prcp", "precip", "precipitation"})
+
+
 def masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     while mask.ndim < values.ndim:
         mask = mask.unsqueeze(1)
@@ -42,9 +45,27 @@ class MultivariableLoss(nn.Module):
         temperature_order_weight: float = 0.05,
         precipitation_conservation_weight: float = 0.05,
         scale_factor: int = 4,
+        precipitation_huber_beta: float = 1.0,
+        precipitation_gradient_weight: float | None = None,
+        input_variable_names: Sequence[str] | None = None,
     ) -> None:
         super().__init__()
         self.variable_names = tuple(variable_names)
+        # Channel order of dynamic_lr; defaults to the predicted variables.
+        self.input_variable_names = tuple(input_variable_names or variable_names)
+        if set(self.variable_names) - set(self.input_variable_names):
+            raise ValueError("Every predicted variable must also be an input variable")
+        if precipitation_huber_beta <= 0.0:
+            raise ValueError("precipitation_huber_beta must be positive")
+        # Huber transition for rainfall in transformed units. The default 1.0 is
+        # the original objective; a value near the typical rainfall residual
+        # scores larger detail errors with the linear (L1) branch instead of
+        # the quadratic one, which otherwise rewards smooth output.
+        self.precipitation_huber_beta = float(precipitation_huber_beta)
+        # None keeps rainfall on the shared gradient weight.
+        self.precipitation_gradient_weight = (
+            None if precipitation_gradient_weight is None else float(precipitation_gradient_weight)
+        )
         self.specs = dict(specs)
         self.variable_weights = {
             name: float((variable_weights or {}).get(name, 1.0)) for name in self.variable_names
@@ -73,13 +94,20 @@ class MultivariableLoss(nn.Module):
         for channel, name in enumerate(self.variable_names):
             pred = prediction[:, channel:channel + 1]
             truth = target[:, channel:channel + 1]
-            huber = masked_mean(F.smooth_l1_loss(pred, truth, reduction="none"), loss_mask)
+            is_precipitation = name in PRECIPITATION_NAMES
+            beta = self.precipitation_huber_beta if is_precipitation else 1.0
+            gradient_weight = (
+                self.precipitation_gradient_weight
+                if is_precipitation and self.precipitation_gradient_weight is not None
+                else self.gradient_weight
+            )
+            huber = masked_mean(F.smooth_l1_loss(pred, truth, reduction="none", beta=beta), loss_mask)
             mae = masked_mean(torch.abs(pred - truth), loss_mask)
             gradients = gradient_loss(pred, truth, loss_mask)
             channel_loss = (
                 self.huber_weight * huber
                 + self.mae_weight * mae
-                + self.gradient_weight * gradients
+                + gradient_weight * gradients
             ) * self.variable_weights[name]
             components[f"{name}_data"] = channel_loss
             total = total + channel_loss
@@ -93,13 +121,16 @@ class MultivariableLoss(nn.Module):
             components["temperature_order"] = order
             total = total + self.temperature_order_weight * order
 
-        precip_names = {"pr", "prcp", "precip", "precipitation"}
         precip_index = next(
-            (index for index, name in enumerate(self.variable_names) if name in precip_names), None
+            (index for index, name in enumerate(self.variable_names) if name in PRECIPITATION_NAMES), None
         )
         if precip_index is not None and self.precipitation_conservation_weight > 0.0:
             prediction_raw = self._inverse(prediction, precip_index).clamp_min(0.0)
-            lr_raw = self._inverse(dynamic_lr, precip_index).clamp_min(0.0)
+            precip_name = self.variable_names[precip_index]
+            lr_index = self.input_variable_names.index(precip_name)
+            lr_raw = inverse_torch(
+                dynamic_lr[:, lr_index:lr_index + 1], self.specs[precip_name]
+            ).clamp_min(0.0)
             coarse_prediction = F.avg_pool2d(
                 prediction_raw, kernel_size=self.scale_factor, stride=self.scale_factor
             )

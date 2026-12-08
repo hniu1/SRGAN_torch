@@ -21,4 +21,8 @@ daymet/dem/
 daymet/prepared/shared/
 checkpoints/*.pt
 dist/
-docs/reference_1990/*.npz
+docs/reference_1990/
+docs/architecture/
+results/
+assets/
+core.*

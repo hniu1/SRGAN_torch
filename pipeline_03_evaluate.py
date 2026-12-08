@@ -105,6 +105,11 @@ def main() -> None:
     device = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = REFINEConfig.from_dict(checkpoint["model_config"])
+    if config.output_variables is not None:
+        raise ValueError(
+            "Checkpoints that predict a subset of their inputs (output_variables) are not supported "
+            "here; use scripts/compare_prcp_models.py"
+        )
     dataset, storage_layout = load_evaluation_dataset(
         args.data_dir, args.split, config.variable_names
     )

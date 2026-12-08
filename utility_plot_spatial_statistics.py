@@ -16,6 +16,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import FuncFormatter
+from matplotlib.path import Path as PolygonPath
+from matplotlib.patches import PathPatch
 
 
 STATISTICS = (
@@ -27,6 +29,14 @@ STATISTICS = (
     ("p05", "tmax", 5.0),
     ("p05", "tmin", 5.0),
 )
+
+# Shared REFINE/Daymet scales for the masked TVA plots; bias scales stay fixed.
+TVA_FIELD_RANGES = {
+    "mean_tmax": (5, 25),
+    "mean_tmin": (-5, 15),
+    "p05_tmin": (-20, 5),
+    "p95_tmax": (10, 40),
+}
 
 
 def _temporal_statistic(values: np.ndarray, percentile: float | None) -> np.ndarray:
@@ -173,6 +183,39 @@ def _format_map_axis(axis, extent: tuple[float, float, float, float]) -> None:
     _add_boundaries(axis)
 
 
+def _region_polygon_path(boundary: Path) -> PolygonPath:
+    """Read a geographic GeoJSON polygon, preserving holes for raster clipping."""
+    document = json.loads(boundary.read_text())
+    crs = document.get("crs", {}).get("properties", {}).get("name", "EPSG:4326")
+    if crs not in {"EPSG:4326", "urn:ogc:def:crs:OGC:1.3:CRS84"}:
+        raise ValueError(f"Region boundary must use longitude/latitude coordinates, got {crs}")
+    features = document.get("features", [document])
+    paths = []
+    for feature in features:
+        geometry = feature.get("geometry", feature)
+        if geometry["type"] == "Polygon":
+            polygons = [geometry["coordinates"]]
+        elif geometry["type"] == "MultiPolygon":
+            polygons = geometry["coordinates"]
+        else:
+            raise ValueError("Region boundary must contain Polygon or MultiPolygon geometry")
+        for polygon in polygons:
+            for index, ring in enumerate(polygon):
+                vertices = np.asarray(ring, dtype=np.float64)[:, :2].copy()
+                vertices[:, 0] = np.mod(vertices[:, 0], 360.0)
+                if not np.array_equal(vertices[0], vertices[-1]):
+                    vertices = np.vstack([vertices, vertices[0]])
+                area = np.sum(vertices[:-1, 0] * vertices[1:, 1] - vertices[1:, 0] * vertices[:-1, 1])
+                if (area > 0) != (index == 0):
+                    vertices = vertices[::-1]
+                codes = np.full(len(vertices), PolygonPath.LINETO, dtype=np.uint8)
+                codes[0], codes[-1] = PolygonPath.MOVETO, PolygonPath.CLOSEPOLY
+                paths.append(PolygonPath(vertices, codes))
+    if not paths:
+        raise ValueError("Region boundary contains no polygons")
+    return PolygonPath.make_compound_path(*paths)
+
+
 class TruthTileReader:
     """Read prepared NPY or raw Stage-2 NetCDF truth one row tile at a time."""
 
@@ -252,9 +295,15 @@ def render_spatial_comparison_plots(
     variable_names: Sequence[str],
     metadata: dict,
     extent: tuple[float, float, float, float],
+    *,
+    plot_subdir: str = "spatial_statistics",
+    region_name: str | None = None,
+    view_extent: tuple[float, float, float, float] | None = None,
+    region_polygon: PolygonPath | None = None,
+    field_ranges: Mapping[str, tuple[float, float]] | None = None,
 ) -> list[Path]:
     """Render comparison figures from existing spatial-statistic arrays."""
-    plot_dir = Path(output_dir) / "spatial_statistics"
+    plot_dir = Path(output_dir) / plot_subdir
     plot_dir.mkdir(parents=True, exist_ok=True)
     plot_paths: list[Path] = []
     for statistic, variable, percentile in STATISTICS:
@@ -265,8 +314,10 @@ def render_spatial_comparison_plots(
         truth_stat = arrays[f"{key}_daymet"]
         difference = arrays[f"{key}_difference"]
         field_cmap, (field_min, field_max) = plot_style(variable, statistic, bias=False)
+        if field_ranges and key in field_ranges:
+            field_min, field_max = field_ranges[key]
         bias_cmap, (bias_min, bias_max) = plot_style(variable, statistic, bias=True)
-        figure, axes = plt.subplots(1, 3, figsize=(15, 5.4), constrained_layout=True)
+        figure, axes = plt.subplots(1, 3, figsize=(15, 4.2 if region_name else 5.4), constrained_layout=True)
         for axis, values, title in (
             (axes[0], model_stat, "REFINE"),
             (axes[1], truth_stat, "Daymet"),
@@ -290,9 +341,17 @@ def render_spatial_comparison_plots(
             fraction=0.055, aspect=28,
         )
         label = "mean" if percentile is None else f"{int(percentile)}th percentile"
-        figure.suptitle(f"1990 {variable} {label}{_unit_label(metadata, variable)}", fontsize=15)
+        region_label = f" — {region_name}" if region_name else ""
+        figure.suptitle(f"1990 {variable} {label}{_unit_label(metadata, variable)}{region_label}", fontsize=15)
         for axis in axes:
-            _format_map_axis(axis, extent)
+            _format_map_axis(axis, view_extent or extent)
+            if region_polygon is not None:
+                for raster in axis.images:
+                    raster.set_clip_path(region_polygon, axis.transData)
+                axis.add_patch(PathPatch(
+                    region_polygon, transform=axis.transData, facecolor="none",
+                    edgecolor="#181818", linewidth=0.7, zorder=5,
+                ))
         path = plot_dir / f"{key}_comparison.png"
         figure.savefig(path, dpi=180)
         plt.close(figure)
@@ -411,6 +470,9 @@ def replot_saved_spatial_statistics(
     data_dir: Path,
     evaluation_dir: Path,
     split: str,
+    region_grid: Path | None = None,
+    region_name: str = "TVA",
+    region_boundary: Path | None = None,
 ) -> list[Path]:
     """Regenerate figures without rereading truth or prediction time series."""
     data_dir = Path(data_dir)
@@ -423,6 +485,65 @@ def replot_saved_spatial_statistics(
     variable_names = tuple(summary["variables"])
     longitude, latitude = _grid_coordinates(manifest, split, variable_names[0])
     extent = _image_extent(longitude, latitude)
+    if region_grid is not None or region_boundary is not None:
+        region_polygon = _region_polygon_path(region_boundary) if region_boundary else None
+        if region_grid is not None:
+            from netCDF4 import Dataset
+
+            with Dataset(region_grid) as dataset:
+                region_lon = np.asarray(dataset.variables["lon"][:], dtype=np.float64)
+                region_lat = np.asarray(dataset.variables["lat"][:], dtype=np.float64)
+            if region_lon.ndim != 1 or region_lat.ndim != 1:
+                raise ValueError("Region grid must have one-dimensional lon/lat coordinates")
+            region_lon = np.mod(region_lon, 360.0)
+            bounds = _image_extent(np.sort(region_lon), np.sort(region_lat))
+        if region_polygon is not None:
+            box = region_polygon.get_extents()
+            polygon_bounds = (np.floor(box.xmin * 10) / 10, np.ceil(box.xmax * 10) / 10,
+                              np.floor(box.ymin * 10) / 10, np.ceil(box.ymax * 10) / 10)
+            if region_grid is None:
+                bounds = polygon_bounds
+            else:
+                bounds = (min(bounds[0], polygon_bounds[0]), max(bounds[1], polygon_bounds[1]),
+                          min(bounds[2], polygon_bounds[2]), max(bounds[3], polygon_bounds[3]))
+        dx = abs(float(np.median(np.diff(longitude))))
+        dy = abs(float(np.median(np.diff(latitude))))
+        columns = np.flatnonzero((longitude + dx / 2 > bounds[0]) & (longitude - dx / 2 < bounds[1]))
+        rows = np.flatnonzero((latitude + dy / 2 > bounds[2]) & (latitude - dy / 2 < bounds[3]))
+        if rows.size < 2 or columns.size < 2:
+            raise ValueError("Region has insufficient overlap with the evaluation grid")
+        if (bounds[0] < min(extent[:2]) or bounds[1] > max(extent[:2])
+                or bounds[2] < min(extent[2:]) or bounds[3] > max(extent[2:])):
+            raise ValueError("Region extends beyond the evaluation grid")
+        row_slice = slice(int(rows[0]), int(rows[-1]) + 1)
+        column_slice = slice(int(columns[0]), int(columns[-1]) + 1)
+        with np.load(evaluation_dir / "spatial_statistics_1990.npz") as saved:
+            arrays = {key: saved[key][row_slice, column_slice] for key in saved.files}
+        cropped_lon, cropped_lat = longitude[column_slice], latitude[row_slice]
+        region_dir = evaluation_dir / "spatial_statistics" / ("tva_masked" if region_polygon else "tva")
+        paths = render_spatial_comparison_plots(
+            arrays, region_dir, variable_names, manifest.get("variable_metadata", {}),
+            _image_extent(cropped_lon, cropped_lat), plot_subdir=".",
+            region_name=region_name, view_extent=bounds, region_polygon=region_polygon,
+            field_ranges=TVA_FIELD_RANGES if region_polygon is not None else None,
+        )
+        arrays_path = region_dir / "spatial_statistics_1990_tva.npz"
+        np.savez_compressed(arrays_path, longitude=cropped_lon, latitude=cropped_lat, **arrays)
+        index = {
+            "region": region_name, "region_grid": str(region_grid.resolve()) if region_grid else None,
+            "region_boundary": str(region_boundary.resolve()) if region_boundary else None,
+            "region_definition": "raster clipped exactly to GeoJSON polygon, including holes" if region_polygon else "rectangular lon/lat grid cell-edge extent; no watershed polygon mask",
+            "bounds_degrees_east_north": [bounds[0] - 360, bounds[1] - 360, bounds[2], bounds[3]],
+            "split": split, "days": summary["days"], "variables": list(variable_names),
+            "source_statistics": str((evaluation_dir / "spatial_statistics_1990.npz").resolve()),
+            "grid_policy": "original evaluation grid, no interpolation; edge cells clipped to region extent",
+            "array_policy": "saved arrays retain the rectangular crop; polygon masking is applied to plotted rasters",
+            "color_scale_policy": "TVA physical-field overrides; all bias scales retain full-domain ranges" if region_polygon is not None else "same fixed ranges as full-domain plots",
+            "field_range_overrides": TVA_FIELD_RANGES if region_polygon is not None else {},
+            "arrays": str(arrays_path.resolve()), "plots": [str(path.resolve()) for path in paths],
+        }
+        (region_dir / "spatial_statistics_index.json").write_text(json.dumps(index, indent=2) + "\n")
+        return paths
     with np.load(evaluation_dir / "spatial_statistics_1990.npz") as arrays:
         return render_spatial_comparison_plots(
             arrays,
@@ -439,6 +560,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--evaluation-dir", type=Path, required=True)
     parser.add_argument("--split", default="test", choices=["train", "val", "test"])
     parser.add_argument("--tile-rows", type=int, default=21)
+    parser.add_argument("--region-grid", type=Path, help="NetCDF lon/lat grid defining an additional regional set (requires --reuse-statistics)")
+    parser.add_argument("--region-name", default="TVA", help="Region label on additional plots")
+    parser.add_argument("--region-boundary", type=Path, help="Geographic GeoJSON polygon to clip regional plots (requires --reuse-statistics)")
     parser.add_argument(
         "--reuse-statistics",
         action="store_true",
@@ -449,12 +573,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    if (args.region_grid is not None or args.region_boundary is not None) and not args.reuse_statistics:
+        raise ValueError("Regional plotting requires --reuse-statistics")
     summary = json.loads((args.evaluation_dir / "evaluation_summary.json").read_text())
     if args.reuse_statistics:
         paths = replot_saved_spatial_statistics(
             data_dir=args.data_dir,
             evaluation_dir=args.evaluation_dir,
             split=args.split,
+            region_grid=args.region_grid,
+            region_name=args.region_name,
+            region_boundary=args.region_boundary,
         )
     else:
         paths = create_spatial_comparison_plots(
