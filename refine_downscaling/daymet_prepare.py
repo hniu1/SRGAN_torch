@@ -102,7 +102,7 @@ def _read_terrain(path: Path, grid) -> np.ndarray:
         field = dataset.variables[names[0]]
         if field.dimensions[-2:] != ("lat", "lon"):
             raise ValueError(f"DEM dimensions must end in lat,lon: {path}")
-        elevation = np.asarray(np.ma.filled(field[:], np.nan), dtype=np.float32).squeeze()
+        elevation = np.ma.asarray(field[:], dtype=np.float32).filled(np.nan).squeeze()
     if elevation.shape != tuple(len(v) for v in grid) or not np.isfinite(elevation).any():
         raise ValueError(f"DEM has invalid geometry or no finite elevation: {path}")
     return elevation

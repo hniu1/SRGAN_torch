@@ -1,0 +1,10 @@
+# REFINE runtime for Lux MI355X (gfx950), Python 3.12, ROCm 7.2.
+--extra-index-url https://download.pytorch.org/whl/rocm7.2
+
+torch==2.11.0+rocm7.2
+torchvision==0.26.0+rocm7.2
+torchaudio==2.11.0+rocm7.2
+numpy==2.4.2
+netCDF4==1.7.4
+cftime==1.6.5
+matplotlib==3.10.8

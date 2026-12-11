@@ -25,10 +25,36 @@ class REFINEConfig:
     static_hr_channels: int = 4
     variable_dropout: float = 0.1
     drop_path: float = 0.1
+    precipitation_adapter: bool = False
+    # Predicted variables; None predicts every input variable. Inputs that are
+    # not predicted (for example tmin/tmax for a rainfall-only model) only
+    # condition the shared representation.
+    output_variables: Optional[tuple[str, ...]] = None
+    # GroupNorm before each decoder GELU. Keeps weak-signal heads (rainfall)
+    # from collapsing into the GELU dead zone; False is the original decoder.
+    decoder_norm: bool = False
+    # Std of the decoder output layer's initial weights. 0 (original) starts
+    # every head at exactly the bilinear baseline, but then the backbone gets no
+    # gradient from a head until that head's output weights grow.
+    decoder_output_init_std: float = 0.0
+
+    @property
+    def outputs(self) -> tuple[str, ...]:
+        return self.variable_names if self.output_variables is None else self.output_variables
 
     def __post_init__(self) -> None:
         if not self.variable_names:
             raise ValueError("At least one variable is required")
+        if self.output_variables is not None:
+            if not self.output_variables or len(set(self.output_variables)) != len(self.output_variables):
+                raise ValueError("output_variables must be non-empty and unique")
+            missing = set(self.output_variables) - set(self.variable_names)
+            if missing:
+                raise ValueError(f"output_variables must also be inputs: {sorted(missing)}")
+            if self.precipitation_adapter:
+                raise ValueError("The precipitation adapter requires output_variables=None")
+        if self.precipitation_adapter and "prcp" not in self.variable_names:
+            raise ValueError("The precipitation adapter requires a prcp channel")
         if self.embed_dim % self.num_heads:
             raise ValueError("embed_dim must be divisible by num_heads")
         if self.scale_factor < 1:
@@ -45,12 +71,23 @@ class REFINEConfig:
     def to_dict(self) -> dict:
         result = asdict(self)
         result["variable_names"] = list(self.variable_names)
+        # Keep legacy configurations byte-for-byte comparable.
+        if not self.decoder_norm:
+            result.pop("decoder_norm")
+        if self.decoder_output_init_std == 0.0:
+            result.pop("decoder_output_init_std")
+        if self.output_variables is None:
+            result.pop("output_variables")
+        else:
+            result["output_variables"] = list(self.output_variables)
         return result
 
     @classmethod
     def from_dict(cls, raw: dict) -> "REFINEConfig":
         values = dict(raw)
         values["variable_names"] = tuple(values["variable_names"])
+        if values.get("output_variables") is not None:
+            values["output_variables"] = tuple(values["output_variables"])
         return cls(**values)
 
 
@@ -302,15 +339,44 @@ class UpsampleFusionStage(nn.Module):
 
 
 class VariableDecoder(nn.Module):
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, norm: bool = False, output_init_std: float = 0.0) -> None:
         super().__init__()
+        hidden = dim // 2
+        normalize = (lambda: nn.GroupNorm(8 if hidden % 8 == 0 else 1, hidden)) if norm else nn.Identity
         self.body = nn.Sequential(
-            nn.Conv2d(dim, dim // 2, 3, padding=1),
+            nn.Conv2d(dim, hidden, 3, padding=1),
+            normalize(),
             nn.GELU(),
-            nn.Conv2d(dim // 2, dim // 2, 3, padding=1),
+            nn.Conv2d(hidden, hidden, 3, padding=1),
+            normalize(),
+            nn.GELU(),
+        ) if norm else nn.Sequential(
+            nn.Conv2d(dim, hidden, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(hidden, hidden, 3, padding=1),
             nn.GELU(),
         )
         self.output = nn.Conv2d(dim // 2, 1, 3, padding=1)
+        if output_init_std > 0.0:
+            nn.init.normal_(self.output.weight, std=output_init_std)
+        else:
+            nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.output(self.body(x))
+
+
+class DirectPrecipitationAdapter(nn.Module):
+    """Rainfall residual from climate, terrain and season at the output grid."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.body = nn.Sequential(
+            nn.Conv2d(channels, 32, 3, padding=1), nn.GELU(),
+            nn.Conv2d(32, 32, 3, padding=1), nn.GELU(),
+        )
+        self.output = nn.Conv2d(32, 1, 3, padding=1)
         nn.init.zeros_(self.output.weight)
         nn.init.zeros_(self.output.bias)
 
@@ -352,7 +418,23 @@ class REFINE(nn.Module):
         self.upsampling = nn.ModuleList([
             UpsampleFusionStage(config.embed_dim, terrain_channels, factor) for factor in stages
         ])
-        self.decoders = nn.ModuleList([VariableDecoder(config.embed_dim) for _ in config.variable_names])
+        self.decoders = nn.ModuleList([VariableDecoder(config.embed_dim, config.decoder_norm, config.decoder_output_init_std)
+            for _ in config.outputs])
+        self.register_buffer(
+            "output_channels",
+            torch.tensor([config.variable_names.index(name) for name in config.outputs], dtype=torch.long),
+            persistent=False,
+        )
+        self.precipitation_adapter = (
+            DirectPrecipitationAdapter(variable_count + terrain_channels + 2)
+            if config.precipitation_adapter else None
+        )
+        if self.precipitation_adapter is not None:
+            # The replaced decoder remains in the checkpoint for compatibility.
+            self.decoders[config.variable_names.index("prcp")].requires_grad_(False)
+            if variable_count == 1:
+                self.requires_grad_(False)
+                self.precipitation_adapter.requires_grad_(True)
 
     def _terrain_features(self, static_lr: torch.Tensor, static_hr: torch.Tensor) -> torch.Tensor:
         lr_elevation = F.interpolate(
@@ -386,8 +468,17 @@ class REFINE(nn.Module):
         terrain = self._terrain_features(static_lr, static_hr)
         for stage in self.upsampling:
             x = stage(x, terrain)
-        residuals = torch.cat([decoder(x) for decoder in self.decoders], dim=1)
         baseline = F.interpolate(dynamic_lr, scale_factor=self.config.scale_factor, mode="bilinear", align_corners=False)
+        if self.config.output_variables is not None:
+            baseline = baseline.index_select(1, self.output_channels)
+        direct = None
+        if self.precipitation_adapter is not None:
+            season_hr = season[:, :, None, None].expand(-1, -1, *baseline.shape[-2:])
+            direct = self.precipitation_adapter(torch.cat([baseline, terrain, season_hr], dim=1))
+        residuals = torch.cat([
+            direct if direct is not None and name == "prcp" else decoder(x)
+            for name, decoder in zip(self.config.outputs, self.decoders)
+        ], dim=1)
         return baseline + residuals
 
 

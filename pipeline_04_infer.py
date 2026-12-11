@@ -14,6 +14,7 @@ import torch
 
 from refine_downscaling.data import FullFieldDataset, validate_checkpoint_manifest
 from refine_downscaling.model import REFINE, REFINEConfig
+from refine_downscaling.inference import predict_full_field
 from refine_downscaling.transforms import (
     inverse_channels_numpy,
     specs_from_manifest,
@@ -151,6 +152,11 @@ def main() -> None:
     specs = specs_from_manifest(manifest)
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = REFINEConfig.from_dict(checkpoint["model_config"])
+    if config.output_variables is not None:
+        raise NotImplementedError(
+            "Checkpoints whose outputs differ from their inputs (output_variables) are not yet "
+            "supported here; use scripts/evaluate_stage1_precipitation.py"
+        )
     validate_checkpoint_manifest(checkpoint, manifest)
     missing = set(config.variable_names) - set(input_paths)
     extra = set(input_paths) - set(config.variable_names)
@@ -299,7 +305,7 @@ def main() -> None:
                         if args.amp and device.type == "cuda" else nullcontext()
                     )
                     with autocast:
-                        predicted = model(batch, static_lr_batch, static_hr_batch, season)
+                        predicted = predict_full_field(model, batch, static_lr_batch, static_hr_batch, season)
                     predicted = predicted.float().cpu().numpy()
                     physical = np.stack([
                         inverse_channels_numpy(sample, config.variable_names, specs) for sample in predicted
@@ -336,6 +342,8 @@ def main() -> None:
         "stage": manifest.get("stage"),
         "scale_factor": config.scale_factor,
         "temperature_order_enforced": args.enforce_temperature_order,
+        "precipitation_boundary": "reflected_adapter_context" if config.precipitation_adapter else (
+            "reflected_backbone_residual_context" if 'prcp' in config.variable_names else "original_model"),
     }
     metadata_path = args.output.with_suffix(args.output.suffix + ".json")
     metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")

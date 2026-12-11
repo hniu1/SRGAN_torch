@@ -52,12 +52,26 @@ def build_parser() -> argparse.ArgumentParser:
     checkpoint_group = parser.add_mutually_exclusive_group()
     checkpoint_group.add_argument("--resume", type=Path)
     checkpoint_group.add_argument(
+        "--init-model", type=Path,
+        help="Load a compatible full model into a fresh run with a fresh optimizer",
+    )
+    checkpoint_group.add_argument(
+        "--init-from-model", type=Path,
+        help="Warm-start every compatible layer from a trained model, mapping decoder heads by "
+             "variable name (e.g. a three-output model into a rainfall-only model)",
+    )
+    checkpoint_group.add_argument(
         "--init-backbone", type=Path,
         help="Warm-start compatible encoder/fusion weights; optimizer and upsampling head start fresh",
     )
     parser.add_argument(
         "--variables", nargs="+",
         help="Prepared variables to train, in channel order (default: every manifest variable)",
+    )
+    parser.add_argument(
+        "--output-variables", nargs="+",
+        help="Subset of --variables to predict; the others are inputs only "
+             "(default: predict every input variable)",
     )
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=4, help="Per process")
@@ -83,7 +97,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gradient-weight", type=float, default=0.1)
     parser.add_argument("--temperature-order-weight", type=float, default=0.05)
     parser.add_argument("--precipitation-conservation-weight", type=float, default=0.05)
+    parser.add_argument("--decoder-norm", action="store_true",
+                        help="GroupNorm inside each decoder (prevents weak-signal head collapse)")
+    parser.add_argument("--decoder-output-init-std", type=float, default=0.0,
+                        help="Random init std of decoder output layers (0 = original zero init)")
+    parser.add_argument("--precipitation-huber-beta", type=float, default=1.0,
+                        help="Huber transition for rainfall in transformed units (1.0 = original objective)")
     parser.add_argument("--amp", action="store_true", help="Use bfloat16 autocast on GPU")
+    parser.add_argument("--precipitation-adapter", action="store_true",
+                        help="Predict precipitation residuals directly from climate and terrain")
+    parser.add_argument("--adapter-only", action="store_true",
+                        help="Freeze the existing model and train only the precipitation adapter")
     parser.add_argument("--seed", type=int, default=42)
     return parser
 
@@ -173,6 +197,47 @@ def initialize_backbone(model: torch.nn.Module, checkpoint_path: Path) -> dict:
     }
 
 
+def initialize_from_model(model: torch.nn.Module, checkpoint_path: Path, manifest: dict) -> dict:
+    """Copy a trained model into a new one whose predicted variables may differ.
+
+    Every non-decoder tensor must exist with the same shape. Decoder heads are
+    matched by variable name, so a three-output model's prcp head initializes
+    a rainfall-only model's single head.
+    """
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    validate_checkpoint_manifest(checkpoint, manifest)
+    source_config = REFINEConfig.from_dict(checkpoint["model_config"])
+    target = unwrap_model(model)
+    if source_config.variable_names != target.config.variable_names:
+        raise ValueError(
+            f"Input variables differ: {source_config.variable_names} != {target.config.variable_names}"
+        )
+    source_state = checkpoint["model"]
+    target_state = target.state_dict()
+    source_index = {name: index for index, name in enumerate(source_config.outputs)}
+    loaded, decoder_map = {}, {}
+    for key, value in target_state.items():
+        source_key = key
+        if key.startswith("decoders."):
+            _, index, rest = key.split(".", 2)
+            name = target.config.outputs[int(index)]
+            if name not in source_index:
+                raise ValueError(f"Source checkpoint has no {name!r} decoder")
+            source_key = f"decoders.{source_index[name]}.{rest}"
+            decoder_map[name] = source_index[name]
+        if source_key not in source_state or source_state[source_key].shape != value.shape:
+            raise ValueError(f"Incompatible or missing source tensor for {key} ({source_key})")
+        loaded[key] = source_state[source_key]
+    target.load_state_dict(loaded, strict=True)
+    return {
+        "checkpoint": str(checkpoint_path),
+        "source_outputs": list(source_config.outputs),
+        "target_outputs": list(target.config.outputs),
+        "decoder_source_indices": decoder_map,
+        "loaded_tensors": len(loaded),
+    }
+
+
 def recover_early_stop_patience(history_path: Path, checkpoint: dict) -> int:
     if "early_stop_patience_count" in checkpoint:
         return int(checkpoint["early_stop_patience_count"])
@@ -234,6 +299,16 @@ def run_epoch(
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
+    core_model = unwrap_model(model)
+    if training and core_model.precipitation_adapter is not None:
+        frozen_representation = all(
+            not parameter.requires_grad for name, parameter in core_model.named_parameters()
+            if not name.startswith("precipitation_adapter.")
+        )
+        if frozen_representation:
+            # Frozen temperature predictions should also retain eval behavior.
+            model.eval()
+            core_model.precipitation_adapter.train()
     sums: dict[str, torch.Tensor] = {}
     steps = 0
     context = torch.enable_grad if training else torch.no_grad
@@ -264,6 +339,8 @@ def run_epoch(
 
 def main() -> None:
     args = build_parser().parse_args()
+    if args.adapter_only and (not args.precipitation_adapter or not (args.init_model or args.resume)):
+        raise ValueError("--adapter-only requires --precipitation-adapter and --init-model or --resume")
     context = initialize_distributed()
     try:
         seed_everything(args.seed + context.rank)
@@ -271,6 +348,9 @@ def main() -> None:
         if any(not manifest["splits"][split]["samples"] for split in ("train", "val")):
             raise ValueError("Training requires nonempty train/val splits in the selected manifest")
         variables = tuple(args.variables or manifest["variables"])
+        output_variables = tuple(args.output_variables) if args.output_variables else None
+        if output_variables == variables:
+            output_variables = None
         config = REFINEConfig(
             variable_names=variables,
             embed_dim=args.embed_dim,
@@ -282,7 +362,12 @@ def main() -> None:
             scale_factor=int(manifest["scale_factor"]),
             variable_dropout=args.variable_dropout,
             drop_path=args.drop_path,
+            precipitation_adapter=args.precipitation_adapter,
+            output_variables=output_variables,
+            decoder_norm=args.decoder_norm,
+            decoder_output_init_std=args.decoder_output_init_std,
         )
+        target_arguments = {} if output_variables is None else {"target_variables": output_variables}
         train_dataset = patch_dataset_class(
             args.data_dir,
             split="train",
@@ -291,6 +376,7 @@ def main() -> None:
             patches_per_day=args.patches_per_day,
             random_patches=True,
             variable_names=variables,
+            **target_arguments,
         )
         validation_dataset = patch_dataset_class(
             args.data_dir,
@@ -300,6 +386,7 @@ def main() -> None:
             patches_per_day=args.validation_patches_per_day,
             random_patches=False,
             variable_names=variables,
+            **target_arguments,
         )
         distributed = context.world_size > 1
         train_loader, train_sampler = make_loader(
@@ -310,7 +397,31 @@ def main() -> None:
         )
 
         model = REFINE(config).to(context.device)
+        if args.init_model:
+            checkpoint = torch.load(args.init_model, map_location="cpu", weights_only=False)
+            validate_checkpoint_manifest(checkpoint, manifest)
+            source_config = REFINEConfig.from_dict(checkpoint["model_config"]).to_dict()
+            target_config = config.to_dict()
+            # A new direct head is the only permitted architecture difference.
+            source_config.pop("precipitation_adapter")
+            target_config.pop("precipitation_adapter")
+            if source_config != target_config:
+                raise ValueError("Initialization checkpoint model configuration does not match CLI configuration")
+            incompatible = model.load_state_dict(checkpoint["model"], strict=False)
+            allowed = (
+                {f"precipitation_adapter.{name}" for name, _ in model.precipitation_adapter.named_parameters()}
+                if model.precipitation_adapter is not None else set()
+            )
+            if set(incompatible.missing_keys) - allowed or incompatible.unexpected_keys:
+                raise ValueError(f"Incompatible initialization weights: {incompatible}")
+        if args.adapter_only:
+            model.requires_grad_(False)
+            model.precipitation_adapter.requires_grad_(True)
         backbone_initialization = None
+        if args.init_from_model:
+            backbone_initialization = initialize_from_model(model, args.init_from_model, manifest)
+            if context.is_main:
+                print(f"Warm-started from {args.init_from_model}: {backbone_initialization}", flush=True)
         if args.init_backbone:
             backbone_initialization = initialize_backbone(model, args.init_backbone)
             if context.is_main:
@@ -324,7 +435,9 @@ def main() -> None:
             device_ids = [context.device.index] if context.device.type == "cuda" else None
             model = DistributedDataParallel(model, device_ids=device_ids)
         objective = MultivariableLoss(
-            variable_names=variables,
+            variable_names=config.outputs,
+            input_variable_names=variables,
+            precipitation_huber_beta=args.precipitation_huber_beta,
             specs=specs_from_manifest(manifest),
             mae_weight=args.mae_weight,
             gradient_weight=args.gradient_weight,
@@ -332,7 +445,8 @@ def main() -> None:
             precipitation_conservation_weight=args.precipitation_conservation_weight,
             scale_factor=config.scale_factor,
         ).to(context.device)
-        optimizer = AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
+        optimizer = AdamW((p for p in model.parameters() if p.requires_grad),
+                          lr=args.learning_rate, weight_decay=args.weight_decay)
         scheduler = torch.optim.lr_scheduler.LambdaLR(
             optimizer,
             lr_lambda=lambda epoch: learning_rate_multiplier(epoch, args.warmup_epochs, args.epochs),
@@ -345,7 +459,7 @@ def main() -> None:
         if args.resume:
             checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
             validate_checkpoint_manifest(checkpoint, manifest)
-            if checkpoint["model_config"] != config.to_dict():
+            if REFINEConfig.from_dict(checkpoint["model_config"]) != config:
                 raise ValueError("Resume checkpoint model configuration does not match CLI configuration")
             unwrap_model(model).load_state_dict(checkpoint["model"])
             optimizer.load_state_dict(checkpoint["optimizer"])
@@ -368,6 +482,8 @@ def main() -> None:
                 "run_dir": str(args.run_dir),
                 "resume": str(args.resume) if args.resume else None,
                 "init_backbone": str(args.init_backbone) if args.init_backbone else None,
+                "init_model": str(args.init_model) if args.init_model else None,
+                "init_from_model": str(args.init_from_model) if args.init_from_model else None,
                 "backbone_initialization": backbone_initialization,
                 "model": config.to_dict(),
                 "parameters": count_parameters(unwrap_model(model)),
@@ -376,6 +492,24 @@ def main() -> None:
             (args.run_dir / "run_config.json").write_text(json.dumps(run_config, indent=2) + "\n")
             print(json.dumps(run_config, indent=2), flush=True)
         barrier()
+
+        if (args.adapter_only and args.init_model) or (args.init_from_model and not args.resume):
+            # Keep the initialized checkpoint as the incumbent: a worse first
+            # epoch must not become the run's "best" merely by being first.
+            initial_validation = run_epoch(
+                model, validation_loader, objective, context.device, args.amp,
+            )
+            best_validation = initial_validation["total"]
+            if context.is_main:
+                (args.run_dir / "initial_validation.json").write_text(
+                    json.dumps(initial_validation, indent=2) + "\n"
+                )
+                save_checkpoint(
+                    args.run_dir / "best.pt", model, optimizer, scheduler, -1,
+                    best_validation, 0, config, manifest,
+                )
+                print(json.dumps({"initial_validation": initial_validation}), flush=True)
+            barrier()
 
         for epoch in range(start_epoch, args.epochs):
             if train_sampler is not None:

@@ -220,6 +220,9 @@ Frontier-specific account, module, and environment settings; adapt them to your
 system before submission. `MV_STAGE=1` or `MV_STAGE=2` selects the stage, with
 separate default data and run directories.
 
+For Lux's MI355X GPUs, use the separate [Lux environment](docs/lux-environment.md)
+and `source scripts/lux_env.sh`.
+
 ## Repository structure
 
 | Path | Purpose |

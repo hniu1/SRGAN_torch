@@ -156,10 +156,17 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
         patches_per_day: int = 8,
         random_patches: bool = True,
         variable_names: Sequence[str] | None = None,
+        target_variables: Sequence[str] | None = None,
     ) -> None:
         if split not in {"train", "val", "test"}:
             raise ValueError("split must be train, val, or test")
         self._initialize_source(data_dir, split, variable_names)
+        # Inputs are every selected variable; targets may be a subset.
+        self.target_variables = (
+            self.variable_names if target_variables is None else tuple(str(name) for name in target_variables)
+        )
+        if not self.target_variables or set(self.target_variables) - set(self.variable_names):
+            raise ValueError("target_variables must be a non-empty subset of the input variables")
         self.core_size = int(core_size)
         self.halo = int(halo)
         self.context_size = self.core_size + 2 * self.halo
@@ -239,6 +246,7 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
             values, valid = self._read_patch(variable, year, day, self.lr_suffix, row, col, size, size)
             lr_values.append(values)
             lr_valid_fields.append(valid)
+        for variable in self.target_variables:
             values, valid = self._read_patch(
                 variable, year, day, self.hr_suffix,
                 row * factor, col * factor, hr_size, hr_size,
@@ -255,7 +263,7 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
         )
         hr_scaled = transform_channels_numpy(
             np.nan_to_num(hr_raw, nan=0.0, posinf=0.0, neginf=0.0),
-            self.variable_names, self.specs,
+            self.target_variables, self.specs,
         )
         lr_scaled[:, ~valid_lr] = 0.0
         hr_scaled[:, ~valid_hr] = 0.0

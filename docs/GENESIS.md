@@ -70,6 +70,45 @@ climate values are zero-filled after normalization and excluded through masks;
 negative precipitation is clamped to zero on training reads. Static domain masks
 use finite DEM and climate values on the first training timestep.
 
+### Riker preparation split
+
+`slurm/01_prepare_riker.slurm` prepares both stages as a CPU job array on
+Riker. Its defaults are training **1982–2016**, validation **2017–2018**, and
+evaluation (`test`) **2019**. The shared aligned TVA sources start in 1982.
+The launcher uses the shared aligned elevation files and the Python executable
+in `/lustre/orion/proj-shared/cli138/7hn/envs/torch_rocm`, which supports the
+NumPy/netCDF4 preparation workload on Riker.
+
+```bash
+mkdir -p logs
+sbatch --export=NONE slurm/01_prepare_riker.slurm
+```
+
+The outputs are
+`daymet/prepared/tva_train1982_2016_val2017_2018_test2019_2019/stage1` and
+`stage2` under the same parent. Pass the corresponding directory explicitly
+as `--data-dir` for training and evaluation; the older default
+`daymet/prepared/stage1` uses the previous split. Use `--split test` for the
+2019 evaluation. Existing prepared manifests cannot be overwritten.
+
+Submit both stages for training on Riker with:
+
+```bash
+sbatch --export=NONE slurm/02_train_riker.slurm
+```
+
+Each array task requests one NVIDIA L40S GPU for 12 hours and trains its stage
+independently for up to 100 epochs, retaining the existing batch size and model
+settings. The CUDA Python environment defaults to
+`/lustre/orion/proj-shared/cli138/7hn/triton/Triton_Lite_Ornl/.venv_native3h/bin/python`;
+set `REFINE_PYTHON` through an explicit `sbatch --export` override to select
+another compatible environment. The launcher requires CUDA and bfloat16 support.
+Checkpoints and configuration are written under
+`artifacts/runs/tva_train1982_2016_val2017_2018_test2019_2019/stageN_riker_JOBID`,
+where `JOBID` is the array job ID. Logs are
+`logs/tva_train_riker-JOBID_N.out` and `.err`. Set `MV_RUN_DIR` and `MV_RESUME`
+to the existing run and checkpoint when explicitly resuming a stage.
+
 ## Train and evaluate separate checkpoints
 
 Inside an allocated GPU session:

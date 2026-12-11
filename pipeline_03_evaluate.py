@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 
 from refine_downscaling.data import FullFieldDataset, validate_checkpoint_manifest
 from refine_downscaling.model import REFINE, REFINEConfig, count_parameters
+from refine_downscaling.inference import predict_full_field
 from refine_downscaling.transforms import inverse_channels_numpy
 from utility_plot_spatial_statistics import create_spatial_comparison_plots
 
@@ -105,6 +106,11 @@ def main() -> None:
     device = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = REFINEConfig.from_dict(checkpoint["model_config"])
+    if config.output_variables is not None:
+        raise NotImplementedError(
+            "Checkpoints whose outputs differ from their inputs (output_variables) are not yet "
+            "supported here; use scripts/evaluate_stage1_precipitation.py"
+        )
     dataset, storage_layout = load_evaluation_dataset(
         args.data_dir, args.split, config.variable_names
     )
@@ -151,7 +157,7 @@ def main() -> None:
             static_hr = batch["static_hr"][:batch_count].to(device)
             season = batch["season"][:batch_count].to(device)
             with amp_context():
-                normalized_prediction = model(dynamic, static_lr, static_hr, season)
+                normalized_prediction = predict_full_field(model, dynamic, static_lr, static_hr, season)
             normalized_prediction = normalized_prediction.float().cpu().numpy()
             target_raw = batch["target_raw"][:batch_count].numpy()
             valid_batch = batch.get("valid_hr")
@@ -202,6 +208,8 @@ def main() -> None:
             order_violations / max(valid_temperature_cells, 1)
         ),
         "temperature_order_enforced": args.enforce_temperature_order,
+        "precipitation_boundary": "reflected_adapter_context" if config.precipitation_adapter else (
+            "reflected_backbone_residual_context" if 'prcp' in config.variable_names else "original_model"),
     }
     summary_path = args.output_dir / "evaluation_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n")
