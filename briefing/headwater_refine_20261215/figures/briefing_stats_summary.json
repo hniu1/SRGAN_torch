@@ -1,0 +1,83 @@
+{
+  "slide1": {
+    "grad_single_member": 0.763,
+    "grad_mean": 0.576,
+    "sharp_gain_pct": 32.4
+  },
+  "slide2": {
+    "obs_grad": 0.926,
+    "single_mem_grad": 0.763,
+    "mean_grad": 0.576
+  },
+  "slide3": {
+    "det_mean_mm": 55.5,
+    "p10_p90_mm": [
+      40.6,
+      69.9
+    ],
+    "obs_mm": 65.4,
+    "clim_14d_mm": 57.5,
+    "prob_above_clim_pct": 34.4,
+    "max_tva_prob60_pct": 81.2,
+    "tva_area_ge50_prob60_pct": 19.2
+  },
+  "slide4": {
+    "zones": [
+      {
+        "name": "Appalachian Headwaters (>=500 m)",
+        "cells": 950,
+        "mean_elev_m": 643.7,
+        "tmean_mean_C": 6.68,
+        "tmean_p10_p90_C": [
+          4.05,
+          8.98
+        ],
+        "prcp_mean_mm": 53.6,
+        "prcp_p10_p90_mm": [
+          27.9,
+          78.4
+        ]
+      },
+      {
+        "name": "Central Plateau & Valley (250-500 m)",
+        "cells": 2955,
+        "mean_elev_m": 339.6,
+        "tmean_mean_C": 8.15,
+        "tmean_p10_p90_C": [
+          5.58,
+          10.59
+        ],
+        "prcp_mean_mm": 52.6,
+        "prcp_p10_p90_mm": [
+          27.6,
+          79.8
+        ]
+      },
+      {
+        "name": "Western & Mainstem Lowlands (<250 m)",
+        "cells": 7473,
+        "mean_elev_m": 152.7,
+        "tmean_mean_C": 9.67,
+        "tmean_p10_p90_C": [
+          7.11,
+          12.15
+        ],
+        "prcp_mean_mm": 56.9,
+        "prcp_p10_p90_mm": [
+          42.3,
+          70.0
+        ]
+      }
+    ]
+  },
+  "slide5": {
+    "regimes_plotted": [
+      "2022-01-01",
+      "2020-02-15",
+      "2019-04-13",
+      "2022-06-25",
+      "2021-10-16",
+      "2019-01-26"
+    ]
+  }
+}

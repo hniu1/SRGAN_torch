@@ -1,0 +1,31 @@
+{
+  "fig1": {
+    "issue": "2020-02-15",
+    "member_p50": 10,
+    "tva_tmean_degC": 10.83,
+    "tva_prcp_14d_mm": 55.8,
+    "tva_zoom_tmean_range_degC": [
+      2.31,
+      18.93
+    ],
+    "tva_zoom_prcp_14d_max_mm": 126.0
+  },
+  "fig2": {
+    "m_p10": 11,
+    "m_p50": 10,
+    "m_p90": 12,
+    "tva_p10_prcp_mm": 40.5,
+    "tva_p50_prcp_mm": 55.8,
+    "tva_p90_prcp_mm": 69.9,
+    "grad_single_member_4km": 0.763,
+    "grad_ens_mean_4km": 0.576
+  },
+  "fig4": {
+    "tva_4km_lapse_rate_degC_per_km": -5.084,
+    "tva_4km_elev_tmean_corr": -0.4323,
+    "tva_4km_elev_range_m": [
+      41.1,
+      1362.2
+    ]
+  }
+}
