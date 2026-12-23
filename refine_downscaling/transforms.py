@@ -11,6 +11,13 @@ import torch
 
 LOG1P_MAX = 15.0
 
+PRECIPITATION_NAMES = frozenset({"pr", "prcp", "precip", "precipitation"})
+RUNOFF_NAMES = frozenset({"runoff", "ro", "mrro", "qtot", "total_runoff"})
+TEMPERATURE_NAMES = frozenset({
+    "tmin", "tmax", "tmean", "tas", "tasmin", "tasmax", "tmp", "temp", "tavg", "temperature",
+})
+LOG1P_VARIABLES = PRECIPITATION_NAMES | RUNOFF_NAMES
+
 
 @dataclass(frozen=True)
 class TransformSpec:
@@ -33,7 +40,7 @@ class TransformSpec:
 
 
 def default_transform_kind(variable: str) -> str:
-    return "log1p_standard" if variable.lower() in {"pr", "prcp", "precip", "precipitation"} else "standard"
+    return "log1p_standard" if variable.lower() in LOG1P_VARIABLES else "standard"
 
 
 def forward_numpy(values: np.ndarray, spec: TransformSpec) -> np.ndarray:
@@ -55,7 +62,7 @@ def inverse_numpy(values: np.ndarray, spec: TransformSpec) -> np.ndarray:
 
 
 def inverse_torch(values: torch.Tensor, spec: TransformSpec) -> torch.Tensor:
-    values = values * spec.std + spec.mean
+    values = values.float() * spec.std + spec.mean
     if spec.kind == "log1p_standard":
         return torch.expm1(torch.clamp_max(values, LOG1P_MAX))
     if spec.kind != "standard":

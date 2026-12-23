@@ -23,11 +23,16 @@ from matplotlib.patches import PathPatch
 STATISTICS = (
     ("mean", "tmin", None),
     ("mean", "tmax", None),
+    ("mean", "tmean", None),
     ("mean", "prcp", None),
+    ("mean", "runoff", None),
     ("p95", "prcp", 95.0),
+    ("p95", "runoff", 95.0),
     ("p95", "tmax", 95.0),
+    ("p95", "tmean", 95.0),
     ("p05", "tmax", 5.0),
     ("p05", "tmin", 5.0),
+    ("p05", "tmean", 5.0),
 )
 
 # Shared REFINE/Daymet scales for the masked TVA plots; bias scales stay fixed.
@@ -58,19 +63,25 @@ def plot_style(variable: str, statistic: str, bias: bool) -> tuple[str, tuple[fl
     statistic_name = {"p95": "95th", "p05": "5th"}.get(statistic, statistic)
     if statistic_name not in {"mean", "95th", "5th"}:
         raise ValueError(f"Unknown statistic {statistic!r}")
-    temperature = variable in {"tmax", "tmin", "tasmax", "tasmin"}
+    temperature = variable in {"tmax", "tmin", "tmean", "tas", "tasmax", "tasmin"}
     if not bias:
         cmap = "Spectral_r" if temperature else "Spectral"
         if variable in {"pr", "prcp"}:
             defaults = {"mean": (0, 5), "95th": (0, 25), "5th": (0, 1)}
+        elif variable in {"runoff", "ro", "mrro", "qtot"}:
+            defaults = {"mean": (0, 3), "95th": (0, 10), "5th": (0, 0.5)}
         elif variable in {"tmax", "tasmax"}:
             defaults = {"mean": (-5, 30), "95th": (0, 40), "5th": (-20, 20)}
+        elif variable in {"tmean", "tas"}:
+            defaults = {"mean": (-10, 25), "95th": (0, 35), "5th": (-25, 15)}
         else:
             defaults = {"mean": (-20, 20), "95th": (0, 50), "5th": (-30, 15)}
     else:
         cmap = "RdBu_r" if temperature else "RdBu"
         if variable in {"pr", "prcp"}:
             defaults = {"mean": (-2, 2), "95th": (-8, 8), "5th": (-0.1, 0.1)}
+        elif variable in {"runoff", "ro", "mrro", "qtot"}:
+            defaults = {"mean": (-1, 1), "95th": (-4, 4), "5th": (-0.1, 0.1)}
         elif variable in {"tmax", "tasmax"}:
             defaults = {"mean": (-2, 2), "95th": (-5, 5), "5th": (-1, 1)}
         else:
@@ -89,20 +100,38 @@ def _grid_coordinates(manifest: dict, split: str, variable: str) -> tuple[np.nda
         return np.arange(width, dtype=np.float64), np.arange(height, dtype=np.float64)
     year = int(manifest["splits"][split]["years"][0])
     source = manifest["source"]
+    y_slice = None
+    x_slice = None
     if manifest.get("storage_layout") == "netcdf_patch_index":
-        from refine_downscaling.stage2_prepare import stage2_source_path
+        var_sources = source.get("variables")
+        if var_sources and variable in var_sources:
+            desc = var_sources[variable]["hr"]
+            if desc.get("op") == "mean":
+                desc = desc["sources"][0]
+            raw_path = Path(desc["path_template"].format(variable=variable, year=year))
+            path = raw_path if raw_path.is_absolute() else (Path(source["data_root"]).parent / raw_path)
+            y_slice = desc.get("y_slice")
+            x_slice = desc.get("x_slice")
+        else:
+            from refine_downscaling.stage2_prepare import stage2_source_path
 
-        path = stage2_source_path(
-            Path(source["data_root"]), variable, year, str(source["hr_suffix"])
-        )
+            path = stage2_source_path(
+                Path(source["data_root"]), variable, year, str(source["hr_suffix"])
+            )
     else:
         path = Path(source["data_root"]) / f"Daymet_ERA5_{variable}_dy_{year}_0p25deg.nc"
     with Dataset(path) as dataset:
         if "lon" not in dataset.variables or "lat" not in dataset.variables:
             height, width = (int(value) for value in manifest["hr_shape"])
             return np.arange(width, dtype=np.float64), np.arange(height, dtype=np.float64)
-        longitude = np.asarray(dataset.variables["lon"][:], dtype=np.float64)
-        latitude = np.asarray(dataset.variables["lat"][:], dtype=np.float64)
+        longitude = np.asarray(
+            dataset.variables["lon"][x_slice[0]:x_slice[1]] if x_slice else dataset.variables["lon"][:],
+            dtype=np.float64,
+        )
+        latitude = np.asarray(
+            dataset.variables["lat"][y_slice[0]:y_slice[1]] if y_slice else dataset.variables["lat"][:],
+            dtype=np.float64,
+        )
     return longitude, latitude
 
 
@@ -233,21 +262,52 @@ class TruthTileReader:
         elif self.layout != "variable_separable_npy":
             raise ValueError(f"Unsupported truth layout {self.layout!r}")
 
-    def _stage2_field(self, variable: str, year: int):
-        key = (variable, year)
+    def _open_dataset(self, path: Path):
+        key = str(path)
         if key not in self.handles:
             try:
                 from netCDF4 import Dataset
             except ImportError as exc:
                 raise RuntimeError("netCDF4 is required for Stage-2 spatial plots") from exc
-            from refine_downscaling.stage2_prepare import stage2_source_path
-
-            source = self.manifest["source"]
-            path = stage2_source_path(
-                Path(source["data_root"]), variable, year, str(source["hr_suffix"])
-            )
             self.handles[key] = Dataset(path)
-        return self.handles[key].variables[f"{variable}_dy"]
+        return self.handles[key]
+
+    def _read_hr_descriptor(self, desc: dict, variable: str, year: int, day_indices: np.ndarray, row0: int, row1: int) -> np.ndarray:
+        from refine_downscaling.prepare import MISSING_ABS_THRESHOLD
+
+        if desc.get("op") == "mean":
+            parts = []
+            for sub in desc["sources"]:
+                arr = self._read_hr_descriptor(sub, variable, year, day_indices, row0, row1)
+                bad = ~np.isfinite(arr) | (np.abs(arr) >= MISSING_ABS_THRESHOLD)
+                if bad.any():
+                    arr = arr.copy()
+                    arr[bad] = np.nan
+                parts.append(arr)
+            return np.mean(np.stack(parts, axis=0), axis=0, dtype=np.float32)
+        raw_path = Path(desc["path_template"].format(variable=variable, year=year))
+        path = raw_path if raw_path.is_absolute() else (self.data_dir / raw_path).resolve()
+        ds = self._open_dataset(path)
+        nc_var = desc.get("nc_variable") or (f"{variable}_dy" if f"{variable}_dy" in ds.variables else variable)
+        y_slice = desc.get("y_slice")
+        x_slice = desc.get("x_slice")
+        y0 = int(y_slice[0]) if y_slice else 0
+        if x_slice:
+            sliced = ds.variables[nc_var][day_indices, y0 + row0:y0 + row1, int(x_slice[0]):int(x_slice[1])]
+        else:
+            sliced = ds.variables[nc_var][day_indices, y0 + row0:y0 + row1, :]
+        return np.asarray(np.ma.filled(sliced, np.nan), dtype=np.float32)
+
+    def _stage2_field(self, variable: str, year: int):
+        from refine_downscaling.stage2_prepare import stage2_source_path
+
+        source = self.manifest["source"]
+        path = stage2_source_path(
+            Path(source["data_root"]), variable, year, str(source["hr_suffix"])
+        )
+        ds = self._open_dataset(path)
+        nc_var = f"{variable}_dy" if f"{variable}_dy" in ds.variables else variable
+        return ds.variables[nc_var]
 
     def read(self, variable: str, row0: int, row1: int) -> tuple[np.ndarray, np.ndarray]:
         if self.layout == "variable_separable_npy":
@@ -261,24 +321,36 @@ class TruthTileReader:
             values = np.asarray(truth, dtype=np.float32)
             return values, np.broadcast_to(valid, values.shape)
 
+        from refine_downscaling.prepare import MISSING_ABS_THRESHOLD
+        from refine_downscaling.transforms import PRECIPITATION_NAMES, RUNOFF_NAMES
+
         width = int(self.manifest["hr_shape"][1])
         values = np.empty((self.days, row1 - row0, width), dtype=np.float32)
         valid = np.empty_like(values, dtype=bool)
+        var_sources = self.manifest.get("source", {}).get("variables")
         for year in np.unique(self.time[:, 0]):
             positions = np.flatnonzero(self.time[:, 0] == year)
             day_indices = self.time[positions, 1].astype(np.int64) - 1
-            field = self._stage2_field(variable, int(year))
-            raw = np.asarray(
-                np.ma.filled(field[day_indices, row0:row1, :], np.nan), dtype=np.float32
-            )
-            current_valid = np.isfinite(raw)
+            if var_sources and variable in var_sources:
+                raw = self._read_hr_descriptor(
+                    var_sources[variable]["hr"], variable, int(year), day_indices, row0, row1
+                )
+            else:
+                field = self._stage2_field(variable, int(year))
+                raw = np.asarray(
+                    np.ma.filled(field[day_indices, row0:row1, :], np.nan), dtype=np.float32
+                )
+            current_valid = np.isfinite(raw) & (np.abs(raw) < MISSING_ABS_THRESHOLD)
             conversion = self.manifest.get("variable_metadata", {}).get(variable, {}).get(
                 "unit_conversion"
             )
             if conversion == "kelvin_to_celsius":
                 raw[current_valid] -= np.float32(273.15)
-            if variable.lower() in {"pr", "prcp", "precip", "precipitation"}:
+            elif conversion == "kgm2s_to_mmday":
+                raw[current_valid] *= np.float32(86400.0)
+            if variable.lower() in (PRECIPITATION_NAMES | RUNOFF_NAMES):
                 raw[current_valid & (raw < 0.0)] = 0.0
+            raw[~current_valid] = np.nan
             values[positions] = raw
             valid[positions] = current_valid
         return values, valid

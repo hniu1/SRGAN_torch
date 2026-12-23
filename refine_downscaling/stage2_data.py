@@ -13,8 +13,16 @@ import torch
 from torch.utils.data import Dataset
 
 from .data import _crop_with_reflection, _validation_origins
+from .prepare import MISSING_ABS_THRESHOLD
 from .stage2_prepare import stage2_source_path
-from .transforms import TransformSpec, specs_from_manifest, transform_channels_numpy
+from .transforms import (
+    PRECIPITATION_NAMES,
+    RUNOFF_NAMES,
+    TransformSpec,
+    forward_numpy,
+    specs_from_manifest,
+    transform_channels_numpy,
+)
 
 
 def load_stage2_manifest(data_dir: Path) -> dict:
@@ -67,20 +75,71 @@ def _select_variables(manifest: dict, requested: Sequence[str] | None) -> tuple[
     return selected
 
 
-def _direct_crop(field, day: int, row: int, col: int, height: int, width: int) -> np.ndarray:
-    source_h, source_w = field.shape[-2:]
+def _direct_crop(
+    field,
+    day: int,
+    row: int,
+    col: int,
+    height: int,
+    width: int,
+    y_offset: int = 0,
+    x_offset: int = 0,
+    domain_h: int | None = None,
+    domain_w: int | None = None,
+) -> np.ndarray:
+    source_h = int(field.shape[-2]) if domain_h is None else int(domain_h)
+    source_w = int(field.shape[-1]) if domain_w is None else int(domain_w)
     top = max(-row, 0)
     left = max(-col, 0)
     bottom = max(row + height - source_h, 0)
     right = max(col + width - source_w, 0)
     row0, row1 = max(row, 0), min(row + height, source_h)
     col0, col1 = max(col, 0), min(col + width, source_w)
-    values = np.asarray(np.ma.filled(field[day, row0:row1, col0:col1], np.nan), dtype=np.float32)
+    values = np.asarray(
+        np.ma.filled(
+            field[day, y_offset + row0:y_offset + row1, x_offset + col0:x_offset + col1],
+            np.nan,
+        ),
+        dtype=np.float32,
+    )
     if top or bottom or left or right:
         values = np.pad(values, ((top, bottom), (left, right)), mode="reflect")
     if values.shape != (height, width):
         raise RuntimeError(f"NetCDF crop produced {values.shape}, expected {(height, width)}")
     return values
+
+
+def _direct_full(
+    field,
+    day: int,
+    y_offset: int = 0,
+    x_offset: int = 0,
+    domain_h: int | None = None,
+    domain_w: int | None = None,
+) -> np.ndarray:
+    if domain_h is None and domain_w is None and y_offset == 0 and x_offset == 0:
+        sliced = field[day]
+    else:
+        source_h = int(field.shape[-2]) if domain_h is None else int(domain_h)
+        source_w = int(field.shape[-1]) if domain_w is None else int(domain_w)
+        sliced = field[day, y_offset:y_offset + source_h, x_offset:x_offset + source_w]
+    return np.asarray(np.ma.filled(sliced, np.nan), dtype=np.float32)
+
+
+def _slice_bounds(descriptor: dict) -> tuple[int, int, int | None, int | None]:
+    y_slice = descriptor.get("y_slice")
+    x_slice = descriptor.get("x_slice")
+    if y_slice is not None:
+        y0, y1 = int(y_slice[0]), int(y_slice[1])
+        domain_h: int | None = y1 - y0
+    else:
+        y0, domain_h = 0, None
+    if x_slice is not None:
+        x0, x1 = int(x_slice[0]), int(x_slice[1])
+        domain_w: int | None = x1 - x0
+    else:
+        x0, domain_w = 0, None
+    return y0, x0, domain_h, domain_w
 
 
 class _Stage2SourceMixin:
@@ -103,11 +162,35 @@ class _Stage2SourceMixin:
         self.lr_shape = tuple(int(value) for value in self.manifest["lr_shape"])
         self.hr_shape = tuple(int(value) for value in self.manifest["hr_shape"])
         self.time = np.load(self.data_dir / "shared" / f"time_{split}.npy", mmap_mode="r")
-        self.data_root = Path(self.manifest["source"]["data_root"])
-        self.lr_suffix = str(self.manifest["source"]["lr_suffix"])
-        self.hr_suffix = str(self.manifest["source"]["hr_suffix"])
+        source = self.manifest["source"]
+        self.data_root = Path(source["data_root"]) if "data_root" in source else self.data_dir
+        self.lr_suffix = str(source.get("lr_suffix", "lr"))
+        self.hr_suffix = str(source.get("hr_suffix", "hr"))
+        self.variable_sources: dict[str, dict] | None = source.get("variables")
+        quality = self.manifest.get("data_quality", {})
+        self.per_variable_masks = bool(quality.get("per_variable_masks", False))
+        self.lr_invalid_fill = str(quality.get("lr_invalid_fill", "zero"))
+        if self.lr_invalid_fill not in {"zero", "nearest"}:
+            raise ValueError(f"Unsupported lr_invalid_fill: {self.lr_invalid_fill!r}")
+        self.nearest_lr_indices: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        if self.lr_invalid_fill == "nearest":
+            shared = self.data_dir / "shared"
+            for name in self.variable_names:
+                idx_path = shared / f"nearest_lr_{name}.npy"
+                if idx_path.exists():
+                    indices = np.load(idx_path)
+                    if indices.shape != (2, *self.lr_shape):
+                        raise ValueError(
+                            f"nearest_lr index map shape mismatch for {name}: "
+                            f"{indices.shape} != {(2, *self.lr_shape)}"
+                        )
+                    self.nearest_lr_indices[name] = (
+                        np.asarray(indices[0], dtype=np.intp),
+                        np.asarray(indices[1], dtype=np.intp),
+                    )
         self._handles: OrderedDict[str, object] = OrderedDict()
-        self.max_open_files = 64
+        # Hold all training years x variables open per worker to avoid Lustre HDF5 open/close thrashing.
+        self.max_open_files = 512
 
     def _dataset(self, path: Path):
         key = str(path)
@@ -126,16 +209,28 @@ class _Stage2SourceMixin:
             old.close()
         return dataset
 
-    def _uses_predictions(self, suffix: str) -> bool:
+    def _uses_predictions(self, suffix: str | None) -> bool:
         return bool(self.stage1_predictions) and suffix == self.lr_suffix
+
+    def _resolve_path(self, template: str, variable: str, year: int) -> Path:
+        path = Path(template.format(variable=variable, year=year))
+        if not path.is_absolute():
+            path = (self.data_dir / path).resolve()
+        return path
+
+    def _descriptor(self, variable: str, suffix: str) -> dict | None:
+        if not self.variable_sources or variable not in self.variable_sources:
+            return None
+        role = "lr" if suffix == self.lr_suffix else "hr"
+        return self.variable_sources[variable][role]
 
     def _field(self, variable: str, year: int, suffix: str):
         if self._uses_predictions(suffix):
             record = self.stage1_predictions["years"][str(year)]
-            path = Path(record["path_template"].format(variable=variable, year=year))
-            if not path.is_absolute():
-                path = self.data_dir / path
-            field = self._dataset(path).variables[f"{variable}_dy"]
+            path = self._resolve_path(record["path_template"], variable, year)
+            ds = self._dataset(path)
+            nc_var = f"{variable}_dy" if f"{variable}_dy" in ds.variables else variable
+            field = ds.variables[nc_var]
             expected_units = self.manifest["variable_metadata"][variable]["units"]
             if getattr(field, "units", None) != expected_units:
                 raise ValueError(f"Stage-1 prediction units must be {expected_units}: {path}")
@@ -144,31 +239,117 @@ class _Stage2SourceMixin:
                 raise ValueError(f"Stage-1 prediction shape differs: {path}: {field.shape} != {expected}")
             return field
         path = stage2_source_path(self.data_root, variable, year, suffix)
-        return self._dataset(path).variables[f"{variable}_dy"]
+        ds = self._dataset(path)
+        nc_var = f"{variable}_dy" if f"{variable}_dy" in ds.variables else variable
+        return ds.variables[nc_var]
 
     def _clean(self, values: np.ndarray, variable: str, suffix: str | None = None) -> tuple[np.ndarray, np.ndarray]:
-        valid = np.isfinite(values)
+        valid = np.isfinite(values) & (np.abs(values) < MISSING_ABS_THRESHOLD)
         metadata = self.manifest.get("variable_metadata", {}).get(variable, {})
+        conversion = metadata.get("unit_conversion", "none")
         # Stage-1 predictions are already written in canonical units.
-        if metadata.get("unit_conversion") == "kelvin_to_celsius" and not self._uses_predictions(suffix):
+        if conversion == "kelvin_to_celsius" and not self._uses_predictions(suffix):
             values = values.copy()
             values[valid] -= np.float32(273.15)
-        if variable in {"pr", "prcp", "precip", "precipitation"}:
+        elif conversion == "kgm2s_to_mmday" and not self._uses_predictions(suffix):
+            values = values.copy()
+            values[valid] *= np.float32(86400.0)
+        if variable.lower() in (PRECIPITATION_NAMES | RUNOFF_NAMES):
             values = values.copy()
             values[valid & (values < 0.0)] = 0.0
+        if not np.all(valid | np.isnan(values)):
+            values = values.copy()
+            values[~valid] = np.nan
         return values, valid
+
+    def _read_descriptor_patch(
+        self, descriptor: dict, variable: str, year: int, day: int,
+        row: int, col: int, height: int, width: int,
+    ) -> np.ndarray:
+        if descriptor.get("op") == "mean":
+            parts = []
+            for sub in descriptor["sources"]:
+                arr = self._read_descriptor_patch(sub, variable, year, day, row, col, height, width)
+                invalid = ~np.isfinite(arr) | (np.abs(arr) >= MISSING_ABS_THRESHOLD)
+                if invalid.any():
+                    arr = arr.copy()
+                    arr[invalid] = np.nan
+                parts.append(arr)
+            stacked = np.stack(parts, axis=0)
+            return np.mean(stacked, axis=0, dtype=np.float32)
+        path = self._resolve_path(descriptor["path_template"], variable, year)
+        ds = self._dataset(path)
+        nc_var = descriptor.get("nc_variable")
+        if nc_var is None:
+            nc_var = f"{variable}_dy" if f"{variable}_dy" in ds.variables else variable
+        y0, x0, dom_h, dom_w = _slice_bounds(descriptor)
+        return _direct_crop(
+            ds.variables[nc_var], day, row, col, height, width,
+            y_offset=y0, x_offset=x0, domain_h=dom_h, domain_w=dom_w,
+        )
+
+    def _read_descriptor_full(
+        self, descriptor: dict, variable: str, year: int, day: int,
+    ) -> np.ndarray:
+        if descriptor.get("op") == "mean":
+            parts = []
+            for sub in descriptor["sources"]:
+                arr = self._read_descriptor_full(sub, variable, year, day)
+                invalid = ~np.isfinite(arr) | (np.abs(arr) >= MISSING_ABS_THRESHOLD)
+                if invalid.any():
+                    arr = arr.copy()
+                    arr[invalid] = np.nan
+                parts.append(arr)
+            stacked = np.stack(parts, axis=0)
+            return np.mean(stacked, axis=0, dtype=np.float32)
+        path = self._resolve_path(descriptor["path_template"], variable, year)
+        ds = self._dataset(path)
+        nc_var = descriptor.get("nc_variable")
+        if nc_var is None:
+            nc_var = f"{variable}_dy" if f"{variable}_dy" in ds.variables else variable
+        y0, x0, dom_h, dom_w = _slice_bounds(descriptor)
+        return _direct_full(
+            ds.variables[nc_var], day,
+            y_offset=y0, x_offset=x0, domain_h=dom_h, domain_w=dom_w,
+        )
 
     def _read_patch(
         self, variable: str, year: int, day: int, suffix: str,
         row: int, col: int, height: int, width: int,
     ) -> tuple[np.ndarray, np.ndarray]:
+        if not self._uses_predictions(suffix):
+            descriptor = self._descriptor(variable, suffix)
+            if descriptor is not None:
+                values = self._read_descriptor_patch(
+                    descriptor, variable, year, day, row, col, height, width
+                )
+                return self._clean(values, variable, suffix)
         values = _direct_crop(self._field(variable, year, suffix), day, row, col, height, width)
         return self._clean(values, variable, suffix)
 
     def _read_full(self, variable: str, year: int, day: int, suffix: str) -> tuple[np.ndarray, np.ndarray]:
+        if not self._uses_predictions(suffix):
+            descriptor = self._descriptor(variable, suffix)
+            if descriptor is not None:
+                values = self._read_descriptor_full(descriptor, variable, year, day)
+                return self._clean(values, variable, suffix)
         field = self._field(variable, year, suffix)
         values = np.asarray(np.ma.filled(field[day], np.nan), dtype=np.float32)
         return self._clean(values, variable, suffix)
+
+    def _fill_invalid_full(
+        self, values: np.ndarray, valid: np.ndarray, variable: str, fallback: float = 0.0
+    ) -> np.ndarray:
+        if variable in self.nearest_lr_indices:
+            iy, ix = self.nearest_lr_indices[variable]
+            safe = np.where(valid, values, np.float32(fallback))
+            filled = np.where(valid, safe, safe[iy, ix])
+            # Guard against unexpected transient NaN at a normally-valid neighbor.
+            still_bad = ~np.isfinite(filled) | (~valid & ~valid[iy, ix])
+            if still_bad.any():
+                filled = np.where(still_bad, np.float32(fallback), filled)
+            return filled.astype(np.float32, copy=False)
+        return np.where(valid, values, np.float32(fallback)).astype(np.float32, copy=False)
 
     def close(self) -> None:
         for dataset in self._handles.values():
@@ -228,6 +409,11 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
         self.coordinates_hr = np.load(shared / "coordinates_hr.npy", mmap_mode="r")
         self.domain_valid_lr = np.load(shared / "valid_lr.npy", mmap_mode="r")
         self.domain_valid_hr = np.load(shared / "valid_hr.npy", mmap_mode="r")
+        self._extra_static_hr_masks = [
+            np.load(shared / f"{name}_valid_hr.npy", mmap_mode="r")
+            for name in self.variable_names
+            if name not in self.target_variables and (shared / f"{name}_valid_hr.npy").exists()
+        ]
         self.elevation_mean = float(self.manifest["static"]["elevation_mean"])
         self.elevation_std = float(self.manifest["static"]["elevation_std"])
         self._deterministic_origins = _validation_origins(
@@ -240,14 +426,15 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
     def _origin(self, patch_index: int) -> tuple[int, int]:
         if not self.random_patches:
             return self._deterministic_origins[patch_index]
+        # Use PyTorch's per-worker RNG so DataLoader workers never sample duplicate origins.
         return (
-            int(np.random.randint(0, self.lr_shape[0] - self.core_size + 1)),
-            int(np.random.randint(0, self.lr_shape[1] - self.core_size + 1)),
+            int(torch.randint(0, self.lr_shape[0] - self.core_size + 1, (1,)).item()),
+            int(torch.randint(0, self.lr_shape[1] - self.core_size + 1, (1,)).item()),
         )
 
     def _static_patch(
         self, row: int, col: int, valid_lr: np.ndarray, valid_hr: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         size = self.context_size
         factor = self.scale_factor
         hr_size = size * factor
@@ -271,7 +458,7 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
         static_hr = np.concatenate([
             hr_elevation, hr_coordinates.astype(np.float32), (valid_hr & domain_hr)[None].astype(np.float32)
         ])
-        return static_lr, static_hr
+        return static_lr, static_hr, domain_lr, domain_hr
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         sample = index // self.patches_per_day
@@ -284,42 +471,80 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
         factor = self.scale_factor
         hr_size = size * factor
 
-        lr_values, lr_valid_fields = [], []
-        hr_values, hr_valid_fields = [], []
+        lr_scaled_fields, lr_valid_fields = [], []
+        hr_scaled_fields, hr_valid_fields = [], []
         for variable in self.variable_names:
-            values, valid = self._read_patch(variable, year, day, self.lr_suffix, row, col, size, size)
-            lr_values.append(values)
-            lr_valid_fields.append(valid)
+            if variable in self.nearest_lr_indices:
+                full_raw, full_valid = self._read_full(variable, year, day, self.lr_suffix)
+                full_scaled = forward_numpy(
+                    np.nan_to_num(full_raw, nan=0.0, posinf=0.0, neginf=0.0),
+                    self.specs[variable],
+                )
+                full_filled = self._fill_invalid_full(full_scaled, full_valid, variable, fallback=0.0)
+                lr_scaled_fields.append(_crop_with_reflection(full_filled, row, col, size, size))
+                lr_valid_fields.append(_crop_with_reflection(full_valid, row, col, size, size) > 0.5)
+            else:
+                values, valid = self._read_patch(variable, year, day, self.lr_suffix, row, col, size, size)
+                scaled = forward_numpy(
+                    np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0),
+                    self.specs[variable],
+                )
+                scaled[~valid] = 0.0
+                lr_scaled_fields.append(scaled)
+                lr_valid_fields.append(valid)
+
         for variable in self.target_variables:
             values, valid = self._read_patch(
                 variable, year, day, self.hr_suffix,
                 row * factor, col * factor, hr_size, hr_size,
             )
-            hr_values.append(values)
+            scaled = forward_numpy(
+                np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0),
+                self.specs[variable],
+            )
+            scaled[~valid] = 0.0
+            hr_scaled_fields.append(scaled)
             hr_valid_fields.append(valid)
-        lr_raw = np.stack(lr_values)
-        hr_raw = np.stack(hr_values)
-        valid_lr = np.logical_and.reduce(lr_valid_fields)
-        valid_hr = np.logical_and.reduce(hr_valid_fields)
-        lr_scaled = transform_channels_numpy(
-            np.nan_to_num(lr_raw, nan=0.0, posinf=0.0, neginf=0.0),
-            self.variable_names, self.specs,
-        )
-        hr_scaled = transform_channels_numpy(
-            np.nan_to_num(hr_raw, nan=0.0, posinf=0.0, neginf=0.0),
-            self.target_variables, self.specs,
-        )
-        lr_scaled[:, ~valid_lr] = 0.0
-        hr_scaled[:, ~valid_hr] = 0.0
-        static_lr, static_hr = self._static_patch(row, col, valid_lr, valid_hr)
 
-        loss_mask = np.zeros((1, hr_size, hr_size), dtype=np.float32)
+        lr_scaled = np.stack(lr_scaled_fields).astype(np.float32, copy=False)
+        hr_scaled = np.stack(hr_scaled_fields).astype(np.float32, copy=False)
+        valid_lr_joint = np.logical_and.reduce(lr_valid_fields)
+        valid_hr_joint = np.logical_and.reduce(hr_valid_fields)
+        if self._extra_static_hr_masks:
+            for extra_mask in self._extra_static_hr_masks:
+                extra_crop = (
+                    _crop_with_reflection(
+                        extra_mask, row * factor, col * factor, hr_size, hr_size
+                    )
+                    > 0.5
+                )
+                valid_hr_joint = valid_hr_joint & extra_crop
+        if not self.per_variable_masks:
+            lr_scaled[:, ~valid_lr_joint] = 0.0
+            hr_scaled[:, ~valid_hr_joint] = 0.0
+        static_lr, static_hr, domain_lr, domain_hr = self._static_patch(
+            row, col, valid_lr_joint, valid_hr_joint
+        )
+
         margin = self.halo * factor
         core_hr = self.core_size * factor
-        loss_mask[:, margin:margin + core_hr, margin:margin + core_hr] = 1.0
-        loss_mask *= static_hr[-1:]
+        if self.per_variable_masks:
+            core_box = np.zeros((1, hr_size, hr_size), dtype=np.float32)
+            core_box[:, margin:margin + core_hr, margin:margin + core_hr] = 1.0
+            loss_mask = core_box * np.stack(
+                [(valid & domain_hr).astype(np.float32) for valid in hr_valid_fields], axis=0
+            )
+            lr_mask = np.stack(
+                [(valid & domain_lr).astype(np.float32) for valid in lr_valid_fields], axis=0
+            )
+        else:
+            loss_mask = np.zeros((1, hr_size, hr_size), dtype=np.float32)
+            loss_mask[:, margin:margin + core_hr, margin:margin + core_hr] = 1.0
+            loss_mask *= static_hr[-1:]
+            lr_mask = None
+
         phase = 2.0 * math.pi * (day_of_year - 1.0) / 365.25
-        return {
+        result = {
             "lr": torch.from_numpy(lr_scaled.copy()),
             "target": torch.from_numpy(hr_scaled.copy()),
             "static_lr": torch.from_numpy(static_lr.copy()),
@@ -327,10 +552,13 @@ class Stage2NetCDFPatchDataset(_Stage2SourceMixin, Dataset):
             "loss_mask": torch.from_numpy(loss_mask),
             "season": torch.tensor([math.sin(phase), math.cos(phase)], dtype=torch.float32),
         }
+        if lr_mask is not None:
+            result["lr_mask"] = torch.from_numpy(lr_mask)
+        return result
 
 
 class Stage2FullFieldDataset(_Stage2SourceMixin, Dataset):
-    """Lazily read one complete 0.25-degree/1/24-degree day for evaluation."""
+    """Lazily read one complete LR/HR day for evaluation or Stage-1 export."""
 
     def __init__(
         self, data_dir: Path, split: str = "test", variable_names: Sequence[str] | None = None,
@@ -359,39 +587,60 @@ class Stage2FullFieldDataset(_Stage2SourceMixin, Dataset):
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         year, day_of_year = (int(value) for value in self.time[index])
         day = day_of_year - 1
-        lr_values, lr_valid_fields = [], []
-        hr_values, hr_valid_fields = [], []
+        lr_scaled_fields, lr_raw_fields, lr_valid_fields = [], [], []
+        hr_raw_fields, hr_valid_fields = [], []
         for variable in self.variable_names:
-            values, valid = self._read_full(variable, year, day, self.lr_suffix)
-            lr_values.append(values)
-            lr_valid_fields.append(valid)
-            values, valid = self._read_full(variable, year, day, self.hr_suffix)
-            hr_values.append(values)
-            hr_valid_fields.append(valid)
-        lr_raw = np.stack(lr_values)
-        target_raw = np.stack(hr_values)
-        valid_lr = np.logical_and.reduce(lr_valid_fields)
-        valid_hr = np.logical_and.reduce(hr_valid_fields)
-        lr_scaled = transform_channels_numpy(
-            np.nan_to_num(lr_raw, nan=0.0, posinf=0.0, neginf=0.0),
-            self.variable_names, self.specs,
-        )
-        lr_scaled[:, ~valid_lr] = 0.0
-        target_raw = np.nan_to_num(target_raw, nan=0.0, posinf=0.0, neginf=0.0)
+            raw_lr, valid_lr = self._read_full(variable, year, day, self.lr_suffix)
+            scaled_lr = forward_numpy(
+                np.nan_to_num(raw_lr, nan=0.0, posinf=0.0, neginf=0.0),
+                self.specs[variable],
+            )
+            if variable in self.nearest_lr_indices:
+                scaled_lr = self._fill_invalid_full(scaled_lr, valid_lr, variable, fallback=0.0)
+                raw_lr_clean = self._fill_invalid_full(raw_lr, valid_lr, variable, fallback=0.0)
+            else:
+                scaled_lr[~valid_lr] = 0.0
+                raw_lr_clean = np.nan_to_num(raw_lr, nan=0.0, posinf=0.0, neginf=0.0)
+            lr_scaled_fields.append(scaled_lr)
+            lr_raw_fields.append(raw_lr_clean)
+            lr_valid_fields.append(valid_lr)
+
+            raw_hr, valid_hr = self._read_full(variable, year, day, self.hr_suffix)
+            hr_raw_fields.append(np.nan_to_num(raw_hr, nan=0.0, posinf=0.0, neginf=0.0))
+            hr_valid_fields.append(valid_hr)
+
+        lr_scaled = np.stack(lr_scaled_fields).astype(np.float32, copy=False)
+        lr_raw = np.stack(lr_raw_fields).astype(np.float32, copy=False)
+        target_raw = np.stack(hr_raw_fields).astype(np.float32, copy=False)
+        valid_lr_joint = np.logical_and.reduce(lr_valid_fields)
+        valid_hr_joint = np.logical_and.reduce(hr_valid_fields)
+        if not self.per_variable_masks:
+            lr_scaled[:, ~valid_lr_joint] = 0.0
         static_lr = self.static_lr.copy()
         static_hr = self.static_hr.copy()
-        static_lr[-1] *= valid_lr
-        static_hr[-1] *= valid_hr
+        static_lr[-1] *= valid_lr_joint
+        static_hr[-1] *= valid_hr_joint
+        if self.per_variable_masks:
+            domain_lr = self.static_lr[-1] > 0.5
+            domain_hr = self.static_hr[-1] > 0.5
+            valid_lr_out = np.stack(
+                [(valid & domain_lr).astype(np.float32) for valid in lr_valid_fields], axis=0
+            )
+            valid_hr_out = np.stack(
+                [(valid & domain_hr).astype(np.float32) for valid in hr_valid_fields], axis=0
+            )
+        else:
+            valid_lr_out = valid_lr_joint[None].astype(np.float32)
+            valid_hr_out = valid_hr_joint[None].astype(np.float32)
         phase = 2.0 * math.pi * (day_of_year - 1.0) / 365.25
         return {
             "lr": torch.from_numpy(lr_scaled.copy()),
-            "lr_raw": torch.from_numpy(
-                np.nan_to_num(lr_raw, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-            ),
-            "target_raw": torch.from_numpy(target_raw.astype(np.float32)),
+            "lr_raw": torch.from_numpy(lr_raw.copy()),
+            "target_raw": torch.from_numpy(target_raw.copy()),
             "static_lr": torch.from_numpy(static_lr),
             "static_hr": torch.from_numpy(static_hr),
-            "valid_hr": torch.from_numpy(valid_hr[None].astype(np.float32)),
+            "valid_lr": torch.from_numpy(valid_lr_out),
+            "valid_hr": torch.from_numpy(valid_hr_out),
             "season": torch.tensor([math.sin(phase), math.cos(phase)], dtype=torch.float32),
             "time": torch.tensor([year, day_of_year], dtype=torch.int16),
         }

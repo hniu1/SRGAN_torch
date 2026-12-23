@@ -29,6 +29,11 @@ class REFINEConfig:
     # predicted (e.g. tmin/tmax for a rainfall-only model) only condition the
     # shared representation.
     output_variables: Optional[tuple[str, ...]] = None
+    # GroupNorm before each decoder GELU. False is the original decoder.
+    decoder_norm: bool = False
+    # Std of the decoder output layer's initial weights. 0.0 starts every head
+    # at the bilinear baseline (original behavior).
+    decoder_output_init_std: float = 0.0
 
     @property
     def outputs(self) -> tuple[str, ...]:
@@ -55,11 +60,17 @@ class REFINEConfig:
             raise ValueError("scale_factor must factor into PixelShuffle stages of 2 and/or 3")
         if not 0.0 <= self.variable_dropout < 1.0:
             raise ValueError("variable_dropout must be in [0, 1)")
+        if self.decoder_output_init_std < 0.0:
+            raise ValueError("decoder_output_init_std must be non-negative")
 
     def to_dict(self) -> dict:
         result = asdict(self)
         result["variable_names"] = list(self.variable_names)
         # Keep configurations that predict every input byte-for-byte unchanged.
+        if not self.decoder_norm:
+            result.pop("decoder_norm")
+        if self.decoder_output_init_std == 0.0:
+            result.pop("decoder_output_init_std")
         if self.output_variables is None:
             result.pop("output_variables")
         else:
@@ -298,7 +309,25 @@ class VariableAwareStem(nn.Module):
         tokens = (features + embeddings + presence).reshape(batch * height * width, self.variable_count, -1)
         key_padding = (~present)[:, None, :].expand(batch, height * width, self.variable_count)
         key_padding = key_padding.reshape(batch * height * width, self.variable_count)
-        tokens, _ = self.cross_variable_attention(tokens, tokens, tokens, key_padding_mask=key_padding, need_weights=False)
+        # Keep batch dim below the 65,535 grid-launch limit of fused SDPA kernels.
+        max_tokens = 32768
+        if tokens.shape[0] > max_tokens:
+            chunks = []
+            for start in range(0, tokens.shape[0], max_tokens):
+                end = start + max_tokens
+                out_chunk, _ = self.cross_variable_attention(
+                    tokens[start:end],
+                    tokens[start:end],
+                    tokens[start:end],
+                    key_padding_mask=key_padding[start:end],
+                    need_weights=False,
+                )
+                chunks.append(out_chunk)
+            tokens = torch.cat(chunks, dim=0)
+        else:
+            tokens, _ = self.cross_variable_attention(
+                tokens, tokens, tokens, key_padding_mask=key_padding, need_weights=False
+            )
         weights = present[:, None, None, :, None].to(tokens.dtype)
         tokens = tokens.view(batch, height, width, self.variable_count, -1)
         fused = (tokens * weights).sum(dim=3) / weights.sum(dim=3).clamp_min(1.0)
@@ -323,16 +352,31 @@ class UpsampleFusionStage(nn.Module):
 
 
 class VariableDecoder(nn.Module):
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, norm: bool = False, output_init_std: float = 0.0) -> None:
         super().__init__()
-        self.body = nn.Sequential(
-            nn.Conv2d(dim, dim // 2, 3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(dim // 2, dim // 2, 3, padding=1),
-            nn.GELU(),
-        )
-        self.output = nn.Conv2d(dim // 2, 1, 3, padding=1)
-        nn.init.zeros_(self.output.weight)
+        hidden = dim // 2
+        if norm:
+            groups = 8 if hidden % 8 == 0 else 1
+            self.body = nn.Sequential(
+                nn.Conv2d(dim, hidden, 3, padding=1),
+                nn.GroupNorm(groups, hidden),
+                nn.GELU(),
+                nn.Conv2d(hidden, hidden, 3, padding=1),
+                nn.GroupNorm(groups, hidden),
+                nn.GELU(),
+            )
+        else:
+            self.body = nn.Sequential(
+                nn.Conv2d(dim, hidden, 3, padding=1),
+                nn.GELU(),
+                nn.Conv2d(hidden, hidden, 3, padding=1),
+                nn.GELU(),
+            )
+        self.output = nn.Conv2d(hidden, 1, 3, padding=1)
+        if output_init_std > 0.0:
+            nn.init.normal_(self.output.weight, std=output_init_std)
+        else:
+            nn.init.zeros_(self.output.weight)
         nn.init.zeros_(self.output.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -373,7 +417,14 @@ class REFINE(nn.Module):
         self.upsampling = nn.ModuleList([
             UpsampleFusionStage(config.embed_dim, terrain_channels, factor) for factor in stages
         ])
-        self.decoders = nn.ModuleList([VariableDecoder(config.embed_dim) for _ in config.outputs])
+        self.decoders = nn.ModuleList([
+            VariableDecoder(
+                config.embed_dim,
+                norm=config.decoder_norm,
+                output_init_std=config.decoder_output_init_std,
+            )
+            for _ in config.outputs
+        ])
         self.register_buffer(
             "output_channels",
             torch.tensor([config.variable_names.index(name) for name in config.outputs], dtype=torch.long),

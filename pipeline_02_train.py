@@ -8,8 +8,16 @@ import json
 import math
 import os
 import random
+import time
 from contextlib import nullcontext
 from pathlib import Path
+
+# Isolate MIOpen SQLite DB per local DDP rank before ROCm/PyTorch initializes.
+if "LOCAL_RANK" in os.environ and os.environ.get("MIOPEN_USER_DB_PATH"):
+    _rank_miopen_db = f"{os.environ['MIOPEN_USER_DB_PATH']}_rank{os.environ['LOCAL_RANK']}"
+    os.makedirs(_rank_miopen_db, exist_ok=True)
+    os.environ["MIOPEN_USER_DB_PATH"] = _rank_miopen_db
+    os.environ["MIOPEN_CUSTOM_CACHE_DIR"] = _rank_miopen_db
 
 import numpy as np
 import torch
@@ -102,6 +110,23 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Huber transition for rainfall in transformed units (1.0 = original objective)")
     parser.add_argument("--precipitation-gradient-weight", type=float, default=None,
                         help="Gradient-loss weight for rainfall only (default: --gradient-weight)")
+    parser.add_argument("--runoff-conservation-weight", type=float, default=0.05)
+    parser.add_argument("--runoff-huber-beta", type=float, default=1.0,
+                        help="Huber transition for runoff in transformed units (1.0 = original objective)")
+    parser.add_argument("--runoff-gradient-weight", type=float, default=None,
+                        help="Gradient-loss weight for runoff only (default: --gradient-weight)")
+    parser.add_argument("--temperature-huber-beta", type=float, default=1.0,
+                        help="Huber transition for temperature variables in transformed units (default: 1.0)")
+    parser.add_argument("--variable-weights", nargs="+", default=None,
+                        help="Optional per-variable loss weights as NAME=WEIGHT (e.g. tmean=2.0)")
+    parser.add_argument("--decoder-norm", action="store_true",
+                        help="Use GroupNorm inside variable decoder heads")
+    parser.add_argument("--decoder-output-init-std", type=float, default=0.0,
+                        help="Initial weight std for decoder output layers (0.0 = exact bilinear start)")
+    parser.add_argument("--no-stage1-predictions", action="store_true",
+                        help="Ignore stage1_predictions in manifest and train on reference LR inputs")
+    parser.add_argument("--max-run-seconds", type=float, default=None,
+                        help="Stop gracefully after an epoch once elapsed walltime reaches this limit")
     parser.add_argument("--amp", action="store_true", help="Use bfloat16 autocast on GPU")
     parser.add_argument("--seed", type=int, default=42)
     return parser
@@ -115,10 +140,47 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def make_loader(dataset, batch_size: int, workers: int, distributed: bool, shuffle: bool):
+def parse_variable_weights(
+    items: list[str] | None, variable_names: tuple[str, ...]
+) -> dict[str, float] | None:
+    if not items:
+        return None
+    weights: dict[str, float] = {}
+    for entry in items:
+        if "=" not in entry:
+            raise ValueError(f"Expected NAME=WEIGHT for --variable-weights, got {entry!r}")
+        name, raw_weight = entry.split("=", 1)
+        weight = float(raw_weight)
+        if weight <= 0.0:
+            raise ValueError(f"Variable weight must be positive for {name!r}: {weight}")
+        if name not in variable_names:
+            raise ValueError(f"Unknown variable {name!r} in --variable-weights; outputs={list(variable_names)}")
+        weights[name] = weight
+    return weights
+
+
+def _seed_worker(worker_id: int) -> None:
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+def make_loader(
+    dataset,
+    batch_size: int,
+    workers: int,
+    distributed: bool,
+    shuffle: bool,
+    spawn_workers: bool = False,
+):
     sampler = None
     if distributed:
         sampler = DistributedSampler(dataset, shuffle=shuffle, drop_last=shuffle)
+    kwargs = {}
+    if workers > 0:
+        kwargs["worker_init_fn"] = _seed_worker
+        if spawn_workers:
+            kwargs["multiprocessing_context"] = "spawn"
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
@@ -128,6 +190,7 @@ def make_loader(dataset, batch_size: int, workers: int, distributed: bool, shuff
         pin_memory=False,
         persistent_workers=workers > 0,
         drop_last=shuffle,
+        **kwargs,
     )
     return loader, sampler
 
@@ -323,8 +386,17 @@ def run_epoch(
                 prediction = model(
                     batch["lr"], batch["static_lr"], batch["static_hr"], batch["season"]
                 )
-                loss, components = objective(
-                    prediction, batch["target"], batch["lr"], batch["loss_mask"]
+            loss, components = objective(
+                prediction.float(),
+                batch["target"],
+                batch["lr"],
+                batch["loss_mask"],
+                lr_mask=batch.get("lr_mask"),
+            )
+            if not torch.isfinite(loss):
+                raise FloatingPointError(
+                    f"Non-finite loss encountered: "
+                    f"{ {k: float(v.detach().cpu()) for k, v in components.items()} }"
                 )
             if training:
                 loss.backward()
@@ -363,8 +435,14 @@ def main() -> None:
             variable_dropout=args.variable_dropout,
             drop_path=args.drop_path,
             output_variables=output_variables,
+            decoder_norm=args.decoder_norm,
+            decoder_output_init_std=args.decoder_output_init_std,
         )
-        target_arguments = {} if output_variables is None else {"target_variables": output_variables}
+        dataset_kwargs = {}
+        if output_variables is not None:
+            dataset_kwargs["target_variables"] = output_variables
+        if args.no_stage1_predictions and manifest.get("storage_layout") == "netcdf_patch_index":
+            dataset_kwargs["use_stage1_predictions"] = False
         train_dataset = patch_dataset_class(
             args.data_dir,
             split="train",
@@ -373,7 +451,7 @@ def main() -> None:
             patches_per_day=args.patches_per_day,
             random_patches=True,
             variable_names=variables,
-            **target_arguments,
+            **dataset_kwargs,
         )
         validation_dataset = patch_dataset_class(
             args.data_dir,
@@ -383,14 +461,17 @@ def main() -> None:
             patches_per_day=args.validation_patches_per_day,
             random_patches=False,
             variable_names=variables,
-            **target_arguments,
+            **dataset_kwargs,
         )
         distributed = context.world_size > 1
+        spawn_workers = manifest.get("storage_layout") == "netcdf_patch_index"
         train_loader, train_sampler = make_loader(
-            train_dataset, args.batch_size, args.num_workers, distributed, shuffle=True
+            train_dataset, args.batch_size, args.num_workers, distributed, shuffle=True,
+            spawn_workers=spawn_workers,
         )
         validation_loader, _ = make_loader(
-            validation_dataset, args.batch_size, args.num_workers, distributed, shuffle=False
+            validation_dataset, args.batch_size, args.num_workers, distributed, shuffle=False,
+            spawn_workers=spawn_workers,
         )
 
         model = REFINE(config).to(context.device)
@@ -415,10 +496,12 @@ def main() -> None:
         if distributed:
             device_ids = [context.device.index] if context.device.type == "cuda" else None
             model = DistributedDataParallel(model, device_ids=device_ids)
+        variable_weights = parse_variable_weights(args.variable_weights, config.outputs)
         objective = MultivariableLoss(
             variable_names=config.outputs,
             input_variable_names=variables,
             specs=specs_from_manifest(manifest),
+            variable_weights=variable_weights,
             mae_weight=args.mae_weight,
             gradient_weight=args.gradient_weight,
             temperature_order_weight=args.temperature_order_weight,
@@ -426,6 +509,10 @@ def main() -> None:
             scale_factor=config.scale_factor,
             precipitation_huber_beta=args.precipitation_huber_beta,
             precipitation_gradient_weight=args.precipitation_gradient_weight,
+            runoff_conservation_weight=args.runoff_conservation_weight,
+            runoff_huber_beta=args.runoff_huber_beta,
+            runoff_gradient_weight=args.runoff_gradient_weight,
+            temperature_huber_beta=args.temperature_huber_beta,
         ).to(context.device)
         optimizer = AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
         scheduler = torch.optim.lr_scheduler.LambdaLR(
@@ -489,7 +576,11 @@ def main() -> None:
                 print(json.dumps({"initial_validation": initial_validation}), flush=True)
             barrier()
 
-        for epoch in range(start_epoch, args.epochs):
+        run_start = time.monotonic()
+        last_completed_epoch = start_epoch - 1
+        completed = start_epoch >= args.epochs or patience >= args.early_stop_patience
+        stop_reason = "already_complete" if completed else "max_epochs"
+        for epoch in ([] if completed else range(start_epoch, args.epochs)):
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
             train_metrics = run_epoch(
@@ -507,6 +598,7 @@ def main() -> None:
                 patience = 0
             else:
                 patience += 1
+            last_completed_epoch = epoch
 
             if context.is_main:
                 record = {
@@ -528,15 +620,48 @@ def main() -> None:
                         best_validation, patience, config, manifest,
                     )
                 print(json.dumps(record), flush=True)
-            stop = patience >= args.early_stop_patience
+            early_stop = patience >= args.early_stop_patience
+            reached_last_epoch = (epoch + 1) >= args.epochs
+            time_limit = (
+                args.max_run_seconds is not None
+                and (time.monotonic() - run_start) >= args.max_run_seconds
+            )
             if distributed:
-                stop_tensor = torch.tensor(int(stop), device=context.device)
-                dist.broadcast(stop_tensor, src=0)
-                stop = bool(stop_tensor.item())
-            if stop:
+                flags = torch.tensor(
+                    [int(early_stop), int(time_limit)], device=context.device
+                )
+                dist.broadcast(flags, src=0)
+                early_stop = bool(flags[0].item())
+                time_limit = bool(flags[1].item())
+            if early_stop:
+                completed = True
+                stop_reason = "early_stopping"
                 if context.is_main:
                     print(f"Early stopping after epoch {epoch}", flush=True)
                 break
+            if reached_last_epoch:
+                completed = True
+                stop_reason = "max_epochs"
+                break
+            if time_limit:
+                completed = False
+                stop_reason = "max_run_seconds"
+                if context.is_main:
+                    print(f"Stopping cleanly after epoch {epoch} due to --max-run-seconds", flush=True)
+                break
+
+        if context.is_main:
+            status = {
+                "complete": bool(completed),
+                "reason": stop_reason,
+                "last_epoch": int(last_completed_epoch),
+                "target_epochs": int(args.epochs),
+                "best_validation": float(best_validation),
+                "early_stop_patience_count": int(patience),
+            }
+            status_tmp = args.run_dir / "training_status.json.tmp"
+            status_tmp.write_text(json.dumps(status, indent=2) + "\n")
+            os.replace(status_tmp, args.run_dir / "training_status.json")
     finally:
         cleanup_distributed()
 

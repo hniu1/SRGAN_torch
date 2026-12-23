@@ -10,11 +10,18 @@ from typing import Dict, Iterable, Mapping, Sequence
 
 import numpy as np
 
-from .transforms import TransformSpec, default_transform_kind
+from .transforms import (
+    PRECIPITATION_NAMES,
+    RUNOFF_NAMES,
+    TEMPERATURE_NAMES,
+    TransformSpec,
+    default_transform_kind,
+)
 
 
 DEFAULT_DATA_ROOT = Path("daymet/data")
 DEFAULT_DEM_ROOT = Path("daymet/dem")
+MISSING_ABS_THRESHOLD = 1.0e20
 
 
 def _netcdf_dataset(path: Path):
@@ -31,10 +38,12 @@ def source_path(data_root: Path, variable: str, year: int, resolution: str) -> P
 
 def _variable_family(variable: str) -> str:
     name = variable.lower()
-    if name in {"tmin", "tmax", "tasmin", "tasmax", "temperature"}:
+    if name in TEMPERATURE_NAMES:
         return "temperature"
-    if name in {"pr", "prcp", "precip", "precipitation"}:
+    if name in PRECIPITATION_NAMES:
         return "precipitation"
+    if name in RUNOFF_NAMES:
+        return "runoff"
     return "other"
 
 
@@ -47,11 +56,24 @@ def _canonical_units(variable: str, source_units: str) -> tuple[str, str]:
         if compact in {"k", "degk", "kelvin"}:
             return "degC", "kelvin_to_celsius"
         raise ValueError(f"Unsupported temperature units {source_units!r} for {variable}")
-    if family == "precipitation":
+    if family in {"precipitation", "runoff"}:
         if compact in {"mm/dy", "mm/day", "mmd-1", "mmday-1"}:
             return "mm/day", "none"
-        raise ValueError(f"Unsupported daily precipitation units {source_units!r} for {variable}")
+        if compact in {"kgm-2s-1", "kg/m2/s", "kg/m^2/s", "kgm^-2s^-1"}:
+            return "mm/day", "kgm2s_to_mmday"
+        raise ValueError(f"Unsupported daily {family} units {source_units!r} for {variable}")
     return source_units, "none"
+
+
+def _resolve_variable_key(dataset, variable: str, nc_variable: str | None = None) -> str:
+    if nc_variable is not None:
+        if nc_variable not in dataset.variables:
+            raise KeyError(f"{nc_variable!r} is missing from {dataset.filepath()}")
+        return nc_variable
+    for candidate in (f"{variable}_dy", variable):
+        if candidate in dataset.variables:
+            return candidate
+    raise KeyError(f"{f'{variable}_dy'!r} is missing from {dataset.filepath()}")
 
 
 @dataclass(frozen=True)
@@ -64,13 +86,13 @@ class VariableRead:
     negative_clamped_count: int
 
 
-def read_variable_diagnostics(path: Path, variable: str) -> VariableRead:
+def read_variable_diagnostics(
+    path: Path, variable: str, nc_variable: str | None = None
+) -> VariableRead:
     if not path.exists():
         raise FileNotFoundError(path)
     with _netcdf_dataset(path) as dataset:
-        key = f"{variable}_dy"
-        if key not in dataset.variables:
-            raise KeyError(f"{key!r} is missing from {path}")
+        key = _resolve_variable_key(dataset, variable, nc_variable)
         field = dataset.variables[key]
         source_units = str(getattr(field, "units", ""))
         canonical_units, conversion = _canonical_units(variable, source_units)
@@ -79,12 +101,17 @@ def read_variable_diagnostics(path: Path, variable: str) -> VariableRead:
     values = np.asarray(values, dtype=np.float32)
     if values.ndim != 3:
         raise ValueError(f"Expected [time, y, x] in {path}, got {values.shape}")
-    finite = np.isfinite(values)
+    finite = np.isfinite(values) & (np.abs(values) < MISSING_ABS_THRESHOLD)
+    if not np.all(finite | np.isnan(values)):
+        values = values.copy()
+        values[~finite] = np.nan
     missing_count = int((~finite).sum())
     if conversion == "kelvin_to_celsius":
         values[finite] -= np.float32(273.15)
+    elif conversion == "kgm2s_to_mmday":
+        values[finite] *= np.float32(86400.0)
     negative_clamped_count = 0
-    if _variable_family(variable) == "precipitation":
+    if _variable_family(variable) in {"precipitation", "runoff"}:
         negative = finite & (values < 0.0)
         negative_clamped_count = int(negative.sum())
         values[negative] = 0.0
@@ -98,13 +125,16 @@ def read_variable_diagnostics(path: Path, variable: str) -> VariableRead:
     )
 
 
-def read_variable(path: Path, variable: str) -> np.ndarray:
-    return read_variable_diagnostics(path, variable).values
+def read_variable(path: Path, variable: str, nc_variable: str | None = None) -> np.ndarray:
+    return read_variable_diagnostics(path, variable, nc_variable=nc_variable).values
 
 
-def read_variable_metadata(path: Path, variable: str) -> dict[str, str]:
+def read_variable_metadata(
+    path: Path, variable: str, nc_variable: str | None = None
+) -> dict[str, str]:
     with _netcdf_dataset(path) as dataset:
-        field = dataset.variables[f"{variable}_dy"]
+        key = _resolve_variable_key(dataset, variable, nc_variable)
+        field = dataset.variables[key]
         source_units = str(getattr(field, "units", ""))
         canonical_units, conversion = _canonical_units(variable, source_units)
         return {

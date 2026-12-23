@@ -19,7 +19,9 @@ from refine_downscaling.transforms import inverse_channels_numpy
 from utility_plot_spatial_statistics import create_spatial_comparison_plots
 
 
-def load_evaluation_dataset(data_dir: Path, split: str, variable_names: tuple[str, ...]):
+def load_evaluation_dataset(
+    data_dir: Path, split: str, variable_names: tuple[str, ...], use_stage1_predictions: bool = True
+):
     manifest = json.loads((Path(data_dir) / "manifest.json").read_text())
     layout = manifest.get("storage_layout")
     if layout == "variable_separable_npy":
@@ -27,7 +29,15 @@ def load_evaluation_dataset(data_dir: Path, split: str, variable_names: tuple[st
     if layout == "netcdf_patch_index":
         from refine_downscaling.stage2_data import Stage2FullFieldDataset
 
-        return Stage2FullFieldDataset(data_dir, split=split, variable_names=variable_names), layout
+        return (
+            Stage2FullFieldDataset(
+                data_dir,
+                split=split,
+                variable_names=variable_names,
+                use_stage1_predictions=use_stage1_predictions,
+            ),
+            layout,
+        )
     raise ValueError(f"Unsupported evaluation storage layout: {layout!r}")
 
 
@@ -42,6 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-days", type=int)
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--no-save-predictions", action="store_true")
+    parser.add_argument("--no-stage1-predictions", action="store_true")
     parser.add_argument("--enforce-temperature-order", action="store_true")
     return parser
 
@@ -65,7 +76,14 @@ class ErrorAccumulator:
         valid: np.ndarray,
     ) -> None:
         for channel in range(len(self.variable_names)):
-            mask = valid & np.isfinite(prediction[channel]) & np.isfinite(target[channel])
+            channel_valid = (
+                valid[channel]
+                if valid.ndim == 3 and valid.shape[0] > 1
+                else (valid[0] if valid.ndim == 3 else valid)
+            )
+            mask = channel_valid & np.isfinite(prediction[channel]) & np.isfinite(target[channel])
+            if not mask.any():
+                continue
             model_error = prediction[channel][mask].astype(np.float64) - target[channel][mask]
             baseline_error = baseline[channel][mask].astype(np.float64) - target[channel][mask]
             self.model_sum[channel] += model_error.sum()
@@ -111,7 +129,10 @@ def main() -> None:
             "here; use scripts/compare_prcp_models.py"
         )
     dataset, storage_layout = load_evaluation_dataset(
-        args.data_dir, args.split, config.variable_names
+        args.data_dir,
+        args.split,
+        config.variable_names,
+        use_stage1_predictions=not args.no_stage1_predictions,
     )
     model = REFINE(config).to(device)
     model.load_state_dict(checkpoint["model"])
@@ -166,7 +187,7 @@ def main() -> None:
 
             for batch_index in range(batch_count):
                 valid = (
-                    valid_batch[batch_index, 0].numpy() > 0.5
+                    valid_batch[batch_index].numpy() > 0.5
                     if valid_batch is not None else default_valid
                 )
                 prediction_raw = inverse_channels_numpy(
@@ -175,9 +196,15 @@ def main() -> None:
                 if "tmin" in config.variable_names and "tmax" in config.variable_names:
                     i_min = config.variable_names.index("tmin")
                     i_max = config.variable_names.index("tmax")
+                    if valid.ndim == 3 and valid.shape[0] > 1:
+                        temp_valid = valid[i_min] & valid[i_max]
+                    elif valid.ndim == 3:
+                        temp_valid = valid[0]
+                    else:
+                        temp_valid = valid
                     invalid = prediction_raw[i_min] > prediction_raw[i_max]
-                    order_violations += int((invalid & valid).sum())
-                    valid_temperature_cells += int(valid.sum())
+                    order_violations += int((invalid & temp_valid).sum())
+                    valid_temperature_cells += int(temp_valid.sum())
                     if args.enforce_temperature_order and invalid.any():
                         midpoint = 0.5 * (prediction_raw[i_min] + prediction_raw[i_max])
                         prediction_raw[i_min][invalid] = midpoint[invalid]

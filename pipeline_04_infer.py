@@ -15,6 +15,8 @@ import torch
 from refine_downscaling.data import FullFieldDataset
 from refine_downscaling.model import REFINE, REFINEConfig
 from refine_downscaling.transforms import (
+    PRECIPITATION_NAMES,
+    RUNOFF_NAMES,
     inverse_channels_numpy,
     specs_from_manifest,
     transform_channels_numpy,
@@ -54,8 +56,13 @@ def parse_inputs(values: list[str]) -> dict[str, Path]:
 
 def resolve_nc_variable(dataset, model_name: str):
     candidates = [model_name, f"{model_name}_dy"]
-    if model_name in {"prcp", "precip", "precipitation"}:
-        candidates.extend(["pr", "precipitation"])
+    lname = model_name.lower()
+    if lname in PRECIPITATION_NAMES:
+        candidates.extend(["pr", "prcp", "precipitation"])
+    elif lname in RUNOFF_NAMES:
+        candidates.extend(["runoff", "ro", "mrro"])
+    elif lname == "tmean":
+        candidates.extend(["tas", "tmp", "temp"])
     for candidate in candidates:
         if candidate in dataset.variables:
             return dataset.variables[candidate], candidate
@@ -144,8 +151,10 @@ def main() -> None:
             "Checkpoints that predict a subset of their inputs (output_variables) are not supported "
             "here; use scripts/compare_prcp_models.py"
         )
-    if config.scale_factor != 6 or int(manifest["scale_factor"]) != 6:
-        raise ValueError("This demo requires a 6x checkpoint and manifest")
+    if config.scale_factor != int(manifest["scale_factor"]):
+        raise ValueError(
+            f"Checkpoint scale_factor ({config.scale_factor}) differs from manifest ({manifest['scale_factor']})"
+        )
     if checkpoint.get("data_manifest", {}).get("transforms", manifest["transforms"]) != manifest["transforms"]:
         raise ValueError("Checkpoint and manifest normalization differ")
     missing = set(config.variable_names) - set(input_paths)
@@ -171,8 +180,30 @@ def main() -> None:
         )
     else:
         raise ValueError(f"Unsupported inference storage layout: {manifest.get('storage_layout')!r}")
-    static_lr = torch.from_numpy(static_source.static_lr)[None].to(device)
-    static_hr = torch.from_numpy(static_source.static_hr)[None].to(device)
+    static_lr_np = static_source.static_lr.copy()
+    static_hr_np = static_source.static_hr.copy()
+    quality = manifest.get("data_quality", {})
+    per_variable_masks = bool(quality.get("per_variable_masks", False))
+    lr_invalid_fill = str(quality.get("lr_invalid_fill", "zero"))
+    nearest_lr_indices: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    shared_dir = args.data_dir / "shared"
+    if per_variable_masks:
+        for name in config.variable_names:
+            for role, arr in (("lr", static_lr_np), ("hr", static_hr_np)):
+                mpath = shared_dir / f"{name}_valid_{role}.npy"
+                if mpath.exists():
+                    arr[-1] *= (np.load(mpath) > 0.5).astype(np.float32)
+    if lr_invalid_fill == "nearest":
+        for name in config.variable_names:
+            idx_path = shared_dir / f"nearest_lr_{name}.npy"
+            if idx_path.exists():
+                idx = np.load(idx_path)
+                nearest_lr_indices[name] = (
+                    np.asarray(idx[0], dtype=np.intp),
+                    np.asarray(idx[1], dtype=np.intp),
+                )
+    static_lr = torch.from_numpy(static_lr_np)[None].to(device)
+    static_hr = torch.from_numpy(static_hr_np)[None].to(device)
     lr_shape = tuple(int(v) for v in manifest["lr_shape"])
     hr_shape = tuple(int(v) for v in manifest["hr_shape"])
 
@@ -190,10 +221,13 @@ def main() -> None:
             variable, source_name = resolve_nc_variable(dataset, name)
             if tuple(variable.shape[-2:]) != lr_shape:
                 raise ValueError(f"{name} grid {variable.shape[-2:]} does not match model LR grid {lr_shape}")
-            from refine_downscaling.prepare import _canonical_units
-            _, conversion = _canonical_units(name, str(getattr(variable, "units", "")))
+            from refine_downscaling.prepare import MISSING_ABS_THRESHOLD, _canonical_units
+            canonical_units, conversion = _canonical_units(name, str(getattr(variable, "units", "")))
             if conversion != "none":
-                raise ValueError(f"{name}: inference requires Celsius, not Kelvin")
+                raise ValueError(
+                    f"{name}: inference requires canonical units ({canonical_units}), "
+                    f"got {getattr(variable, 'units', '')!r} (conversion={conversion})"
+                )
             for key in ("lat", "lon", "time"):
                 if key in dataset.variables:
                     coordinate = dataset.variables[key]
@@ -238,11 +272,27 @@ def main() -> None:
                         )
                         for name in config.variable_names
                     ], axis=1)
-                    if not np.isfinite(raw).all():
+                    valid = np.isfinite(raw) & (np.abs(raw) < MISSING_ABS_THRESHOLD)
+                    if not per_variable_masks and not valid.all():
                         raise ValueError("Inference inputs contain missing/nonfinite values")
                     for channel, name in enumerate(config.variable_names):
-                        if name == "prcp" and np.any(raw[:, channel] < 0):
+                        lname = name.lower()
+                        ch_valid = valid[:, channel]
+                        ch_vals = raw[:, channel]
+                        if lname in PRECIPITATION_NAMES and np.any(ch_vals[ch_valid] < 0):
                             raise ValueError("Inference precipitation must be nonnegative")
+                        if lname in RUNOFF_NAMES and np.any(ch_vals[ch_valid] < 0):
+                            raise ValueError("Inference runoff must be nonnegative")
+                        if not ch_valid.all():
+                            if name in nearest_lr_indices:
+                                iy, ix = nearest_lr_indices[name]
+                                for b in range(ch_vals.shape[0]):
+                                    v = ch_valid[b]
+                                    safe = np.where(v, ch_vals[b], np.float32(0.0))
+                                    filled = np.where(v, safe, safe[iy, ix])
+                                    raw[b, channel] = np.where(np.isfinite(filled), filled, np.float32(0.0))
+                            else:
+                                raw[:, channel] = np.where(ch_valid, ch_vals, np.float32(0.0))
                     normalized = np.stack([
                         transform_channels_numpy(sample, config.variable_names, specs) for sample in raw
                     ])
