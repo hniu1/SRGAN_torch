@@ -2,7 +2,8 @@
 
 **Date:** 2026-12-15  
 **Compute Platform:** OLCF Lux (AMD Instinct MI355X `gfx950`, 288 GB HBM3E, Slurm account `geo172`)  
-**Repository / Branch:** `/lustre/orion/proj-shared/cli138/7hn/water4energy/refine` (`transformer_fusion_variables`)  
+**Repository / Branch:** `refine` (`feat/haoran/headwater-refine-4km-handoff-v1`, 3-channel `(tmin, tmax, prcp)` no-runoff handoff snapshot)  
+**Staged Yang / TVA Handoff Package (`geo172`):** `/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/`  
 **Status:** Complete & SHA-256 verified across all 4 HEADWATER Wave-3 (`W3-E`) spatial ensemble packs
 
 ---
@@ -80,9 +81,10 @@ We coupled **HEADWATER** Wave-3 (`W3-E`) 1° sub-seasonal-to-seasonal (S2S) spat
 
 ## 3. Output Storage Paths & Verified File Inventory
 
-### 3.1 Primary Production Directory (All 4 Packs — `80.8 GiB` Total)
-**Path:** `/lustre/orion/proj-shared/cli138/7hn/water4energy/refine/artifacts/headwater_refine_v1/`  
-**Consolidated Manifest:** `/lustre/orion/proj-shared/cli138/7hn/water4energy/refine/artifacts/headwater_refine_v1/manifest_v1.json`
+### 3.1 Primary Production & Handoff Directory (All 4 Packs — `80.8 GiB` Total)
+**Staged Handoff Path (`geo172`, consumed by TVA 52-site `tva_inflow` pipeline):** `/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/`  
+**Original Lux Run Archive (`cli138`):** `/lustre/orion/proj-shared/cli138/7hn/water4energy/refine/artifacts/headwater_refine_v1/`  
+**Consolidated Manifest:** `/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/manifest_v1.json` (tracked copy in [docs/headwater_refine_4km_handoff_v1/manifest_v1.json](headwater_refine_4km_handoff_v1/manifest_v1.json))
 
 | Output NetCDF-4 File | Bytes | Size (GiB) | Wall Time (s) | Verified SHA-256 |
 | --- | ---: | ---: | ---: | --- |
@@ -223,8 +225,8 @@ import h5py
 import numpy as np
 
 nc_path = (
-    "/lustre/orion/proj-shared/cli138/7hn/water4energy/refine/"
-    "artifacts/headwater_refine_v1/headwater_refine_4km_d15_28_e3sm_ft.nc"
+    "/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/"
+    "headwater_refine_4km_d15_28_e3sm_ft.nc"
 )
 
 with h5py.File(nc_path, "r") as f:
@@ -252,8 +254,8 @@ with h5py.File(nc_path, "r") as f:
 import xarray as xr
 
 ds = xr.open_dataset(
-    "/lustre/orion/proj-shared/cli138/7hn/water4energy/refine/"
-    "artifacts/headwater_refine_v1/headwater_refine_4km_d15_44_e3sm_ft.nc",
+    "/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/"
+    "headwater_refine_4km_d15_44_e3sm_ft.nc",
     chunks={"issue": 1, "member": 1},
 )
 window_days = int(ds.attrs["window_days"])  # 30

@@ -1,7 +1,8 @@
 # HEADWATER → REFINE 4 km Downscaling Pipeline (Option A) on OLCF Lux
 
 **Date:** 14 December 2026  
-**Scope:** End-to-end 2-stage buffered REFINE downscaling (`1° → 0.25° → 1/24°`, ~4 km) of all 4 SHA-256-verified HEADWATER Wave-3 (`W3-E`) spatial ensemble packs (`172` weekly issues × `32` calibrated members = `5,504` realizations per pack; `22,016` total).
+**Scope:** End-to-end 2-stage buffered REFINE downscaling (`1° → 0.25° → 1/24°`, ~4 km; 3-channel `(tmin, tmax, prcp)`, no runoff channel) of all 4 SHA-256-verified HEADWATER Wave-3 (`W3-E`) spatial ensemble packs (`172` weekly issues × `32` calibrated members = `5,504` realizations per pack; `22,016` total) for downstream TVA 52-site inflow handoff.  
+**Staged Handoff Directory (`geo172`):** `/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/`
 
 ---
 
@@ -53,7 +54,7 @@ Runs one pack per GPU in parallel (`~10–15 min` expected walltime; `01:30:00` 
 sbatch slurm/19_downscale_headwater_lux.slurm
 ```
 
-*(Optional: to write directly into the shared `geo172` handoff directory, run `HW_REFINE_OUT_DIR=/lustre/orion/geo172/proj-shared/water4energy/HEADWATER/runs/wave3_20261206/refine_4km_handoff sbatch slurm/19_downscale_headwater_lux.slurm`.)*
+*(Optional: to write directly into the shared `geo172` handoff directory, run `HW_REFINE_OUT_DIR=/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1 sbatch slurm/19_downscale_headwater_lux.slurm`.)*
 
 ---
 

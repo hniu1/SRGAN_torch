@@ -24,5 +24,11 @@ dist/
 docs/reference_1990/
 docs/architecture/
 results/
-assets/
+assets/*
+!assets/boundaries/
+assets/boundaries/*
+!assets/boundaries/README.md
+!assets/boundaries/ne_50m_admin_0_countries.geojson
+!assets/boundaries/ne_50m_admin_1_states_provinces.geojson
+!assets/boundaries/tva_power_service_area.geojson
 core.*

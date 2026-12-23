@@ -1,0 +1,157 @@
+{
+  "schema": "headwater_refine_4km_manifest_v1",
+  "handoff_root": "/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1",
+  "source_archive_root": "/lustre/orion/cli138/proj-shared/7hn/water4energy/refine/artifacts/headwater_refine_v1",
+  "created_utc": "2026-12-15T19:05:00Z",
+  "n_packs": 4,
+  "packs": [
+    {
+      "schema": "headwater_refine_4km_summary_v1",
+      "arm": "d15_28_e3sm_ft",
+      "role": "primary_weeks_3_4",
+      "horizon": "d15_28",
+      "window_days": 14,
+      "precip_mode": "daymet_anom",
+      "inference_domain": "headwater",
+      "relative_path": "headwater_refine_4km_d15_28_e3sm_ft.nc",
+      "output_nc": "/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/headwater_refine_4km_d15_28_e3sm_ft.nc",
+      "original_output_nc": "/lustre/orion/cli138/proj-shared/7hn/water4energy/refine/artifacts/headwater_refine_v1/headwater_refine_4km_d15_28_e3sm_ft.nc",
+      "bytes": 21526706063,
+      "sha256": "34cd6daff94024d14b0052b9b12e34ed7ae8460dd7fd6b19e9fb99256249e1e4",
+      "source_pack": "/lustre/orion/geo172/proj-shared/water4energy/HEADWATER/runs/wave3_20261206/refine_tva_handoff/headwater_32x40_d15_28_e3sm_ft.npz",
+      "source_pack_sha256": "355cc6d12cf92dccf780f2b65174577ee5bbdcaab801516a6f01d0d34d7d5955",
+      "n_issues": 172,
+      "n_members": 32,
+      "grid_4km_shape": [
+        768,
+        960
+      ],
+      "tva_4km_cells": 11378,
+      "wall_time_sec": 691.27,
+      "tva_clim_comparison": {
+        "daymet_mean_tmean_degC": 15.072,
+        "daymet_mean_prcp_window_mm": 52.776,
+        "era5_mean_prcp_window_mm": 48.429
+      },
+      "tva_4km_hindcast_check": {
+        "tmean_p10_p90_coverage_pct": 81.98,
+        "prcp_p10_p90_coverage_pct": 70.93,
+        "tmean_anom_r": -0.0639,
+        "prcp_anom_r": 0.1038,
+        "tmean_ens_mean_mae_degC": 1.746,
+        "prcp_ens_mean_mae_mm": 24.453
+      }
+    },
+    {
+      "schema": "headwater_refine_4km_summary_v1",
+      "arm": "d15_44_e3sm_ft",
+      "role": "primary_month_ahead",
+      "horizon": "d15_44",
+      "window_days": 30,
+      "precip_mode": "daymet_anom",
+      "inference_domain": "headwater",
+      "relative_path": "headwater_refine_4km_d15_44_e3sm_ft.nc",
+      "output_nc": "/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/headwater_refine_4km_d15_44_e3sm_ft.nc",
+      "original_output_nc": "/lustre/orion/cli138/proj-shared/7hn/water4energy/refine/artifacts/headwater_refine_v1/headwater_refine_4km_d15_44_e3sm_ft.nc",
+      "bytes": 21482745883,
+      "sha256": "d1d5cee9a4a6cdf481bab0d613756554220c49314141565649a188d0d5d5af0f",
+      "source_pack": "/lustre/orion/geo172/proj-shared/water4energy/HEADWATER/runs/wave3_20261206/refine_tva_handoff/headwater_32x40_d15_44_e3sm_ft.npz",
+      "source_pack_sha256": "68f566f68d3d264a34311ac00f11ba91e3a0ea5a9652debd5f0215815a06d389",
+      "n_issues": 172,
+      "n_members": 32,
+      "grid_4km_shape": [
+        768,
+        960
+      ],
+      "tva_4km_cells": 11378,
+      "wall_time_sec": 690.18,
+      "tva_clim_comparison": {
+        "daymet_mean_tmean_degC": 14.946,
+        "daymet_mean_prcp_window_mm": 113.199,
+        "era5_mean_prcp_window_mm": 103.841
+      },
+      "tva_4km_hindcast_check": {
+        "tmean_p10_p90_coverage_pct": 80.81,
+        "prcp_p10_p90_coverage_pct": 68.6,
+        "tmean_anom_r": -0.1034,
+        "prcp_anom_r": 0.1392,
+        "tmean_ens_mean_mae_degC": 1.39,
+        "prcp_ens_mean_mae_mm": 38.281
+      }
+    },
+    {
+      "schema": "headwater_refine_4km_summary_v1",
+      "arm": "d15_28_era5_ctrl",
+      "role": "baseline_weeks_3_4",
+      "horizon": "d15_28",
+      "window_days": 14,
+      "precip_mode": "daymet_anom",
+      "inference_domain": "headwater",
+      "relative_path": "headwater_refine_4km_d15_28_era5_ctrl.nc",
+      "output_nc": "/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/headwater_refine_4km_d15_28_era5_ctrl.nc",
+      "original_output_nc": "/lustre/orion/cli138/proj-shared/7hn/water4energy/refine/artifacts/headwater_refine_v1/headwater_refine_4km_d15_28_era5_ctrl.nc",
+      "bytes": 21868312942,
+      "sha256": "66f1b8ed939f6a5ba3e99fb41c50a9e8753ad96c0dd5b153117f5bbc81138fdc",
+      "source_pack": "/lustre/orion/geo172/proj-shared/water4energy/HEADWATER/runs/wave3_20261206/refine_tva_handoff/headwater_32x40_d15_28_era5_ctrl.npz",
+      "source_pack_sha256": "d018f0ba415ce0479a465e7e5a34beb8fc09e912973cec649e14d3c9b2d92329",
+      "n_issues": 172,
+      "n_members": 32,
+      "grid_4km_shape": [
+        768,
+        960
+      ],
+      "tva_4km_cells": 11378,
+      "wall_time_sec": 698.54,
+      "tva_clim_comparison": {
+        "daymet_mean_tmean_degC": 15.072,
+        "daymet_mean_prcp_window_mm": 52.776,
+        "era5_mean_prcp_window_mm": 48.429
+      },
+      "tva_4km_hindcast_check": {
+        "tmean_p10_p90_coverage_pct": 70.35,
+        "prcp_p10_p90_coverage_pct": 76.74,
+        "tmean_anom_r": 0.1054,
+        "prcp_anom_r": 0.0699,
+        "tmean_ens_mean_mae_degC": 1.744,
+        "prcp_ens_mean_mae_mm": 24.186
+      }
+    },
+    {
+      "schema": "headwater_refine_4km_summary_v1",
+      "arm": "d15_44_era5_ctrl",
+      "role": "baseline_month_ahead",
+      "horizon": "d15_44",
+      "window_days": 30,
+      "precip_mode": "daymet_anom",
+      "inference_domain": "headwater",
+      "relative_path": "headwater_refine_4km_d15_44_era5_ctrl.nc",
+      "output_nc": "/lustre/orion/proj-shared/geo172/7hn/headwater_refine_4km_handoff_v1/headwater_refine_4km_d15_44_era5_ctrl.nc",
+      "original_output_nc": "/lustre/orion/cli138/proj-shared/7hn/water4energy/refine/artifacts/headwater_refine_v1/headwater_refine_4km_d15_44_era5_ctrl.nc",
+      "bytes": 21850360025,
+      "sha256": "1596c7c2851e19eab188f14364287cf4957e884914060f8872f44835d9429455",
+      "source_pack": "/lustre/orion/geo172/proj-shared/water4energy/HEADWATER/runs/wave3_20261206/refine_tva_handoff/headwater_32x40_d15_44_era5_ctrl.npz",
+      "source_pack_sha256": "e5a1cd5414cbdc256b3ea78e2656f251aefbe264826675ba7712c88d3c4f9336",
+      "n_issues": 172,
+      "n_members": 32,
+      "grid_4km_shape": [
+        768,
+        960
+      ],
+      "tva_4km_cells": 11378,
+      "wall_time_sec": 697.93,
+      "tva_clim_comparison": {
+        "daymet_mean_tmean_degC": 14.946,
+        "daymet_mean_prcp_window_mm": 113.199,
+        "era5_mean_prcp_window_mm": 103.841
+      },
+      "tva_4km_hindcast_check": {
+        "tmean_p10_p90_coverage_pct": 69.19,
+        "prcp_p10_p90_coverage_pct": 76.16,
+        "tmean_anom_r": 0.0312,
+        "prcp_anom_r": 0.1905,
+        "tmean_ens_mean_mae_degC": 1.421,
+        "prcp_ens_mean_mae_mm": 38.114
+      }
+    }
+  ]
+}

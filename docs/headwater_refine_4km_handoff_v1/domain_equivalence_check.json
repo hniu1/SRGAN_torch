@@ -1,0 +1,14 @@
+{
+  "arm": "d15_28_e3sm_ft",
+  "issue": "2020-02-15",
+  "members_tested": [
+    0,
+    1
+  ],
+  "tva_tmean_max_abs_diff_degC": 0.220633,
+  "tva_tmean_mean_abs_diff_degC": 0.011758,
+  "tva_prcp_max_abs_diff_mm_day": 0.141258,
+  "tva_prcp_mean_abs_diff_mm_day": 0.015758,
+  "full_domain_tmean_mean_abs_diff_degC": 0.076156,
+  "full_domain_prcp_mean_abs_diff_mm_day": 0.044744
+}

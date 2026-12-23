@@ -1,0 +1,34 @@
+{
+  "schema": "headwater_refine_4km_summary_v1",
+  "arm": "d15_44_era5_ctrl",
+  "horizon": "d15_44",
+  "window_days": 30,
+  "precip_mode": "daymet_anom",
+  "inference_domain": "headwater",
+  "output_nc": "/lustre/orion/cli138/proj-shared/7hn/water4energy/refine/artifacts/headwater_refine_v1/headwater_refine_4km_d15_44_era5_ctrl.nc",
+  "bytes": 21850360025,
+  "sha256": "1596c7c2851e19eab188f14364287cf4957e884914060f8872f44835d9429455",
+  "source_pack": "/lustre/orion/geo172/proj-shared/water4energy/HEADWATER/runs/wave3_20261206/refine_tva_handoff/headwater_32x40_d15_44_era5_ctrl.npz",
+  "source_pack_sha256": "e5a1cd5414cbdc256b3ea78e2656f251aefbe264826675ba7712c88d3c4f9336",
+  "n_issues": 172,
+  "n_members": 32,
+  "grid_4km_shape": [
+    768,
+    960
+  ],
+  "tva_4km_cells": 11378,
+  "wall_time_sec": 697.93,
+  "tva_clim_comparison": {
+    "daymet_mean_tmean_degC": 14.946,
+    "daymet_mean_prcp_window_mm": 113.199,
+    "era5_mean_prcp_window_mm": 103.841
+  },
+  "tva_4km_hindcast_check": {
+    "tmean_p10_p90_coverage_pct": 69.19,
+    "prcp_p10_p90_coverage_pct": 76.16,
+    "tmean_anom_r": 0.0312,
+    "prcp_anom_r": 0.1905,
+    "tmean_ens_mean_mae_degC": 1.421,
+    "prcp_ens_mean_mae_mm": 38.114
+  }
+}
